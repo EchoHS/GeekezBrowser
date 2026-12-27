@@ -1,5 +1,4 @@
-const { Base64 } = require('js-base64');
-const { URL } = require('url');
+import { URL } from 'node:url';
 
 function decodeBase64Content(str) {
     try {
@@ -128,10 +127,10 @@ function parseProxyLink(link, tag) {
 
             outbound.protocol = "vmess";
             outbound.settings = {
-                vnext: [{
-                    address: vmess.add, port: parseInt(vmess.port),
-                    users: [{ id: vmess.id, alterId: parseInt(vmess.aid || 0), security: normalizeVmessSecurity(vmess.scy) }]
-                }]
+                address: vmess.add,
+                port: parseInt(vmess.port, 10),
+                id: vmess.id,
+                security: normalizeVmessSecurity(vmess.scy)
             };
 
             const net = vmess.net || "tcp";
@@ -164,15 +163,11 @@ function parseProxyLink(link, tag) {
 
             outbound.protocol = "vless";
             outbound.settings = {
-                vnext: [{
-                    address: urlObj.hostname,
-                    port: parseInt(urlObj.port),
-                    users: [{
-                        id: urlObj.username,
-                        encryption: params.get("encryption") || "none",
-                        flow: params.get("flow") || ""
-                    }]
-                }]
+                address: urlObj.hostname,
+                port: parseInt(urlObj.port, 10),
+                id: urlObj.username,
+                encryption: params.get("encryption") || "none",
+                flow: params.get("flow") || ""
             };
 
             outbound.streamSettings = { network: type, security: security };
@@ -217,7 +212,7 @@ function parseProxyLink(link, tag) {
             const type = params.get("type") || "tcp";
 
             outbound.protocol = "trojan";
-            outbound.settings = { servers: [{ address: urlObj.hostname, port: parseInt(urlObj.port), password: urlObj.username }] };
+            outbound.settings = { address: urlObj.hostname, port: parseInt(urlObj.port, 10), password: urlObj.username };
             outbound.streamSettings = {
                 network: type,
                 security: params.get("security") || "tls",
@@ -303,16 +298,12 @@ function parseProxyLink(link, tag) {
                 throw new Error(`Unsupported Shadowsocks cipher method: ${method}`);
             }
             
-            // Minimalist settings matching v2rayN format
             outbound.settings = {
-                servers: [{
-                    address: host,
-                    port: parseInt(port),
-                    method: method,
-                    password: password,
-                    ota: false,
-                    level: 1
-                }]
+                address: host,
+                port: parseInt(port, 10),
+                method,
+                password,
+                level: 1
             };
 
             // Minimalist streamSettings
@@ -325,11 +316,6 @@ function parseProxyLink(link, tag) {
                 const queryStr = fullLinkForParams.split('?')[1];
                 const urlParams = new URLSearchParams(queryStr);
                 
-                // Only add uot if explicitly requested (match v2rayN export which lacks it)
-                if (urlParams.get('uot') === '1' || urlParams.get('uot') === 'true') {
-                    outbound.settings.servers[0].uot = true;
-                }
-
                 const plugin = urlParams.get('plugin');
                 if (plugin && plugin.includes('obfs')) {
                     const pluginParts = plugin.split(';');
@@ -440,41 +426,33 @@ function parseProxyLink(link, tag) {
             }
 
             outbound.settings = {
-                servers: [{
-                    address: address,
-                    port: port,
-                    users: username ? [{ user: username, pass: password }] : []
-                }]
+                address,
+                port,
+                ...(username ? { user: username, pass: password } : {})
             };
         } else if (link.includes(':') && !link.includes('://')) {
             // Handle IP:Port:User:Pass format (e.g., 107.150.98.193:1536:user:pass)
             const parts = link.split(':');
-            if (parts.length === 4) {
-                outbound.protocol = "socks";
-                outbound.settings = {
-                    servers: [{
-                        address: parts[0],
-                        port: parseInt(parts[1]),
-                        users: [{ user: parts[2], pass: parts[3] }]
-                    }]
-                };
-            } else if (parts.length === 2) {
-                // IP:Port without auth
-                outbound.protocol = "socks";
-                outbound.settings = {
-                    servers: [{
-                        address: parts[0],
-                        port: parseInt(parts[1]),
-                        users: []
-                    }]
-                };
-            } else {
+            if (parts.length !== 2 && parts.length !== 4) {
                 throw new Error("Invalid IP:Port:User:Pass format");
             }
-        } else if (link.startsWith('http')) {
+            const [address, port, user, pass] = parts;
+            outbound.protocol = "socks";
+            outbound.settings = { address, port: parseInt(port, 10), ...(user ? { user, pass } : {}) };
+        } else if (/^https?:\/\//i.test(link)) {
             const urlObj = new URL(link);
+            const useTls = urlObj.protocol === 'https:';
+            // URL.port is empty for both omitted and explicitly specified default ports.
+            const port = Number(urlObj.port || (useTls ? 443 : 80));
+            if (port < 1 || port > 65535) throw new Error('Invalid HTTP proxy port');
+
             outbound.protocol = "http";
-            outbound.settings = { servers: [{ address: urlObj.hostname, port: parseInt(urlObj.port), users: urlObj.username ? [{ user: urlObj.username, pass: urlObj.password }] : [] }] };
+            outbound.settings = {
+                address: urlObj.hostname,
+                port,
+                ...(urlObj.username ? { user: urlObj.username, pass: urlObj.password } : {})
+            };
+            if (useTls) outbound.streamSettings = { network: 'tcp', security: 'tls' };
         } else { throw new Error("Unsupported protocol"); }
     } catch (e) { console.error("Parse Proxy Error:", e?.message || e); throw e; }
     return outbound;

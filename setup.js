@@ -12,6 +12,7 @@ const PLATFORM_ARCH = `${os.platform()}-${os.arch()}`; // e.g., darwin-arm64, wi
 const BIN_DIR = path.join(RESOURCES_BIN, PLATFORM_ARCH);
 const GH_PROXY = 'https://gh-proxy.com/';
 const XRAY_API_URL = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest';
+const XRAY_FALLBACK_VERSION = 'v26.12.22';
 
 // --- 辅助工具：格式化字节 ---
 function formatBytes(bytes) {
@@ -201,8 +202,8 @@ async function main() {
             xrayVersion = await getLatestXrayVersion(!isGlobal);
             console.log(`📦 Latest version: ${xrayVersion}`);
         } catch (e) {
-            console.log('⚠️  Failed to get latest version, using fallback: v26.10.31');
-            xrayVersion = 'v26.10.31';
+            xrayVersion = XRAY_FALLBACK_VERSION;
+            console.log(`⚠️  Failed to get latest version, using fallback: ${xrayVersion}`);
         }
 
         const baseUrl = `https://github.com/XTLS/Xray-core/releases/download/${xrayVersion}/${xrayAsset}`;

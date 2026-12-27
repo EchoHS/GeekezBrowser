@@ -4404,16 +4404,19 @@ async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTar
 }
 
 async function runProxyLatencyTest(proxyStr) {
-    const tempPort = await getAvailablePort();
-    const tempConfigPath = path.join(app.getPath('userData'), `test_config_${tempPort}.json`);
+    let outbound;
+    try {
+        outbound = parseProxyLink(proxyStr, "proxy_test");
+    } catch (err) {
+        return { success: false, msg: "Format Err" };
+    }
+
+    let tempConfigDir;
     let xrayProcess = null;
     try {
-        let outbound;
-        try {
-            outbound = parseProxyLink(proxyStr, "proxy_test");
-        } catch (err) {
-            return { success: false, msg: "Format Err" };
-        }
+        const tempPort = await getAvailablePort();
+        tempConfigDir = await fs.mkdtemp(path.join(app.getPath('userData'), 'proxy-test-'));
+        const tempConfigPath = path.join(tempConfigDir, 'config.json');
         const config = {
             log: { loglevel: "warning" },
             inbounds: [{
@@ -4434,31 +4437,28 @@ async function runProxyLatencyTest(proxyStr) {
         await fs.writeJson(tempConfigPath, config);
 
         xrayProcess = spawn(BIN_PATH, ['-c', tempConfigPath], { cwd: BIN_DIR, env: { ...process.env, 'XRAY_LOCATION_ASSET': RESOURCES_BIN }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-        let xrayErr = '';
-        xrayProcess.stderr.on('data', d => {
-            const chunk = d.toString();
-            xrayErr += chunk;
-            if (xrayErr.length > 5000) xrayErr = xrayErr.substring(xrayErr.length - 5000);
+        xrayProcess.stdout.resume();
+        xrayProcess.stderr.resume();
+        const processStopped = new Promise((resolve) => {
+            xrayProcess.once('error', (error) => resolve(`Xray could not start (${error.code || 'spawn failed'})`));
+            xrayProcess.once('exit', (code, signal) => resolve(`Xray exited (${code ?? signal})`));
         });
-        xrayProcess.stdout.on('data', () => { });
-
-        const ready = await waitForLocalPortReady(tempPort, 1500);
-        if (!ready || xrayProcess.exitCode !== null) {
-            return { success: false, msg: `Xray crashed: ${xrayErr.substring(0, 150) || 'unknown'}` };
+        const startupError = await Promise.race([
+            processStopped,
+            waitForLocalPortReady(tempPort, 1500).then(ready => ready ? null : 'Xray SOCKS port did not become ready')
+        ]);
+        if (startupError) {
+            return { success: false, msg: startupError };
         }
 
-        const result = await measureSocksConnectLatency(tempPort, 4000);
-        if (!result.success && !result.xrayLog && xrayErr) {
-            result.xrayLog = xrayErr.substring(0, 500);
-        }
-        await forceKill(xrayProcess.pid);
-        xrayProcess = null;
-        try { fs.unlinkSync(tempConfigPath); } catch (e) { }
-        return result;
+        return await measureSocksConnectLatency(tempPort, 4000);
     } catch (err) {
-        if (xrayProcess) try { await forceKill(xrayProcess.pid); } catch (e) { }
-        try { fs.unlinkSync(tempConfigPath); } catch (e) { }
         return { success: false, msg: err.message };
+    } finally {
+        if (xrayProcess && xrayProcess.exitCode === null && xrayProcess.signalCode === null) {
+            await forceKill(xrayProcess.pid);
+        }
+        if (tempConfigDir) await fs.remove(tempConfigDir).catch(() => {});
     }
 }
 
@@ -5753,7 +5753,13 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
     if (!profile) throw new Error('Profile not found');
     const progressProfileName = profile.name || profileId;
 
-    ensureProxyStrValid(profile.proxyStr);
+    try {
+        ensureProxyStrValid(profile.proxyStr);
+    } catch (error) {
+        await markLaunching(false);
+        emitProfileLaunchProgress(sender, { visible: false });
+        throw error;
+    }
     profile.fingerprint = normalizeFingerprint(profile.fingerprint || {});
     updateLaunchProgress(
         12,

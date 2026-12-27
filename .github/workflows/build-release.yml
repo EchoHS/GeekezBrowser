@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  XRAY_FALLBACK_VERSION: 'v26.10.31'
+  XRAY_FALLBACK_VERSION: 'v26.12.22'
   ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/electron-builder
 
 jobs:
@@ -73,7 +73,7 @@ jobs:
         id: xray
         shell: bash
         run: |
-          RESPONSE=$(curl -sL "https://api.github.com/repos/XTLS/Xray-core/releases/latest")
+          RESPONSE=$(curl -fsSL "https://api.github.com/repos/XTLS/Xray-core/releases/latest") || RESPONSE=''
           VER=$(echo "$RESPONSE" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('tag_name',''))" 2>/dev/null || echo "")
           [ -z "$VER" ] && VER="${{ env.XRAY_FALLBACK_VERSION }}"
           echo "version=$VER" >> $GITHUB_OUTPUT
