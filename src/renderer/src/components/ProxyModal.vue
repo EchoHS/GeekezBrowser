@@ -126,7 +126,7 @@
                     rows="5"
                     spellcheck="false"
                     autocomplete="off"
-                    placeholder="vmess:// / vless:// / trojan:// / ss:// / socks:// / http:// / Direct"
+                    placeholder="vmess:// / vless:// / trojan:// / ss:// / socks:// / http:// / wireguard:// / Direct"
                 ></textarea>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:14px;">

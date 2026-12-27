@@ -1,4 +1,5 @@
 import { URL } from 'node:url';
+import { parseWireGuardLink } from './wireguard.js';
 
 function decodeBase64Content(str) {
     try {
@@ -120,6 +121,7 @@ function parseProxyLink(link, tag) {
     link = link.trim();
 
     try {
+        if (/[\r\n]/.test(link)) throw new Error('Proxy link must be a single line');
         if (link.startsWith('vmess://')) {
             const base64Str = link.replace('vmess://', '');
             const configStr = decodeBase64Content(base64Str);
@@ -154,6 +156,9 @@ function parseProxyLink(link, tag) {
         }
         else if (/^(?:hy2|hysteria2):\/\//i.test(link)) {
             outbound = parseHysteria2Link(link, tag);
+        }
+        else if (/^wireguard:\/\//i.test(link)) {
+            outbound = parseWireGuardLink(link, tag);
         }
         else if (link.startsWith('vless://')) {
             const urlObj = new URL(link);
