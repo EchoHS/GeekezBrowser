@@ -2,6 +2,8 @@ const { app, BrowserWindow, ipcMain, dialog, screen, shell, Tray, Menu, nativeIm
 const path = require('path');
 const fs = require('fs-extra');
 const { spawn, exec, execSync } = require('child_process');
+const { once } = require('events');
+const { setTimeout: delay } = require('timers/promises');
 const puppeteer = require('puppeteer'); // 使用原生 puppeteer，不带 extra
 const yaml = require('js-yaml');
 const http = require('http');
@@ -3238,7 +3240,7 @@ function emitProfileLaunchProgress(sender, payload) {
 
 async function focusRunningProfileWindow(profileId) {
     const proc = activeProcesses[profileId];
-    if (!proc || !proc.browser) return false;
+    if (!proc || !(await reconnectProfileBrowser(profileId, proc))) return false;
 
     try {
         const pages = await proc.browser.pages();
@@ -3335,29 +3337,56 @@ async function stopRunningProfile(profileId, options = {}) {
     const { refreshMenu = true } = options;
     const proc = activeProcesses[profileId];
     if (!proc) return false;
+    if (proc.stopPromise) return proc.stopPromise;
 
     proc.stopping = true;
-    try {
-        await passkeyRuntimes.get(profileId)?.manager?.flush();
-        await passkeyRuntimes.get(profileId)?.manager?.close();
-    } catch (failure) {
-        proc.stopping = false;
-        throw failure;
-    }
-    passkeyRuntimes.delete(profileId);
-    clearProfileRuntimeLanguageState(profileId);
-    await forceKill(proc.xrayPid);
-    try { await proc.browser.close(); } catch (e) { }
-    if (proc.logFd !== undefined) {
-        try { fs.closeSync(proc.logFd); } catch (e) { }
-    }
+    proc.stopPromise = (async () => {
+        await proc.reconnectingBrowser;
+        const runtime = passkeyRuntimes.get(profileId);
+        try {
+            if (!hasChildExited(proc.browserProcess)) {
+                await runtime?.manager?.flush();
+                if (proc.browser !== proc.launchedBrowser && isBrowserConnected(proc.browser)) {
+                    await proc.browser.close();
+                    if (!hasChildExited(proc.browserProcess)) {
+                        await once(proc.browserProcess, 'exit', { signal: AbortSignal.timeout(3000) }).catch(() => {});
+                    }
+                }
+                if (!hasChildExited(proc.browserProcess)) await proc.launchedBrowser.close();
+                if (!hasChildExited(proc.browserProcess)) throw new Error('Chromium did not exit');
+            }
+        } catch (failure) {
+            if (!hasChildExited(proc.browserProcess)) throw failure;
+        }
 
-    delete activeProcesses[profileId];
-    broadcastProfileStopped(profileId);
-    if (refreshMenu) {
-        refreshTrayMenu().catch(() => { });
-    }
-    return true;
+        try {
+            await runtime?.manager?.close();
+            passkeyRuntimes.delete(profileId);
+        } catch (failure) {
+            runtime.storageError = true;
+            runtime.apiRevoked = true;
+            void dialog.showMessageBox({ type: 'error', title: 'GeekEZ Guard', message: '环境 Passkey 数据保存失败，请勿切换终端', detail: '待保存数据仍保留在当前主体内存中，请修复磁盘问题后重新启动环境。' });
+        }
+        // A recovery already in progress must release its child before the log FD is closed.
+        await proc.recoveringProxy?.catch(() => {});
+        await forceKill(proc.xrayPid);
+        if (proc.logFd !== undefined) {
+            try { fs.closeSync(proc.logFd); } catch (e) { }
+        }
+        for (const name of ['Cache', 'Code Cache']) {
+            const cacheDir = path.join(proc.userDataDir, 'Default', name);
+            if (fs.existsSync(cacheDir)) await fs.emptyDir(cacheDir).catch(() => {});
+        }
+        clearProfileRuntimeLanguageState(profileId);
+        delete activeProcesses[profileId];
+        broadcastProfileStopped(profileId);
+        if (refreshMenu) refreshTrayMenu().catch(() => {});
+        return true;
+    })().finally(() => {
+        proc.stopPromise = null;
+        proc.stopping = false;
+    });
+    return proc.stopPromise;
 }
 
 async function stopAllRunningProfilesFromTray() {
@@ -3938,11 +3967,11 @@ ipcMain.handle('check-updates', async () => {
 });
 ipcMain.handle('get-proxy-remark', (event, link) => { return getProxyRemark(link) || ''; });
 ipcMain.handle('fetch-url', async (e, url) => { try { const res = await fetch(url); if (!res.ok) throw new Error('HTTP ' + res.status); return await res.text(); } catch (e) { throw e.message; } });
-async function waitForLocalPortReady(port, timeoutMs = 1500) {
+async function waitForLocalPortReady(port, timeoutMs = 1500, { signal, processRef } = {}) {
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+    while (!signal?.aborted && !hasChildExited(processRef) && Date.now() - start < timeoutMs) {
         const ok = await new Promise((resolve) => {
-            const socket = net.connect({ host: '127.0.0.1', port });
+            const socket = net.connect({ host: '127.0.0.1', port, signal });
             const finish = (value) => {
                 try { socket.destroy(); } catch (e) { }
                 resolve(value);
@@ -3952,7 +3981,9 @@ async function waitForLocalPortReady(port, timeoutMs = 1500) {
             socket.setTimeout(200, () => finish(false));
         });
         if (ok) return true;
-        await new Promise((r) => setTimeout(r, 50));
+        await delay(50, undefined, { signal }).catch(error => {
+            if (!signal?.aborted) throw error;
+        });
     }
     return false;
 }
@@ -4020,21 +4051,70 @@ function isBrowserConnected(browser) {
     }
 }
 
+function hasChildExited(child) {
+    return child?.exitCode != null || child?.signalCode != null;
+}
+
+function canRecoverProfile(profileId, proc) {
+    return activeProcesses[profileId] === proc && !isAppQuitting && !proc.stopping && !hasChildExited(proc.browserProcess);
+}
+
+async function reconnectProfileBrowser(profileId, proc) {
+    if (!canRecoverProfile(profileId, proc)) return false;
+    if (isBrowserConnected(proc.browser)) return true;
+    if (proc.reconnectingBrowser) return proc.reconnectingBrowser;
+
+    proc.reconnectingBrowser = (async () => {
+        let connection;
+        try {
+            connection = await puppeteer.connect({
+                browserWSEndpoint: proc.launchedBrowser.wsEndpoint(),
+                defaultViewport: null,
+                protocolTimeout: 15000,
+                wsOptions: { handshakeTimeout: 3000 }
+            });
+            if (!canRecoverProfile(profileId, proc)) return false;
+            await proc.restoreBrowserRuntime(connection);
+            if (!canRecoverProfile(profileId, proc) || !isBrowserConnected(connection)) return false;
+            proc.browser = connection;
+            watchProfileBrowserConnection(profileId, proc, connection);
+            console.log(`[Browser Recovery] ${profileId}: CDP reconnected`);
+            return true;
+        } catch (error) {
+            console.warn(`[Browser Recovery] ${profileId}: CDP reconnect failed (${error?.code || error?.name || 'WebSocket error'})`);
+            return false;
+        } finally {
+            if (connection && proc.browser !== connection) await connection.disconnect().catch(() => {});
+        }
+    })().finally(() => { proc.reconnectingBrowser = null; });
+    return proc.reconnectingBrowser;
+}
+
+function watchProfileBrowserConnection(profileId, proc, browser) {
+    browser.once('disconnected', () => {
+        if (proc.browser !== browser || !canRecoverProfile(profileId, proc)) return;
+        console.warn(`[Browser Recovery] ${profileId}: CDP disconnected while Chromium is running`);
+        void reconnectProfileBrowser(profileId, proc);
+    });
+}
+
 function attachXrayExitRecovery(profileId, child) {
     if (!child) return;
     const scheduleRecovery = (code, signal) => {
         const proc = activeProcesses[profileId];
-        if (!proc || proc.stopping || proc.xrayProcess !== child) return;
+        if (!proc || proc.xrayProcess !== child) return;
         proc.xrayPid = null;
+        if (!canRecoverProfile(profileId, proc)) return;
         console.warn(`[Xray Recovery] ${profileId}: process exited (code=${code}, signal=${signal || 'none'})`);
         setTimeout(() => {
+            if (!canRecoverProfile(profileId, proc) || proc.xrayProcess !== child) return;
             recoverProfileProxy(profileId, 'unexpected-xray-exit').catch((error) => {
                 console.error(`[Xray Recovery] ${profileId}: ${error?.message || error}`);
             });
         }, 500);
     };
 
-    if (child.exitCode !== null) {
+    if (hasChildExited(child)) {
         scheduleRecovery(child.exitCode, child.signalCode);
         return;
     }
@@ -4049,18 +4129,16 @@ async function restartProfileXray(profileId, proc, reason) {
     await sleep(150);
 
     for (let attempt = 1; attempt <= 3; attempt++) {
-        if (activeProcesses[profileId] !== proc || proc.stopping || !isBrowserConnected(proc.browser)) {
-            return false;
-        }
+        if (!canRecoverProfile(profileId, proc)) return false;
 
         const child = spawnXrayProcess(proc.xrayConfigPath, proc.logFd);
         proc.xrayProcess = child;
         proc.xrayPid = child.pid || null;
-        attachXrayExitRecovery(profileId, child);
 
         if (await waitForLocalPortReady(proc.localPort, 2500)) {
             await sleep(100);
-            if (child.exitCode === null) {
+            if (child.pid && !hasChildExited(child) && canRecoverProfile(profileId, proc)) {
+                attachXrayExitRecovery(profileId, child);
                 console.log(`[Xray Recovery] ${profileId}: restored on port ${proc.localPort} (${reason})`);
                 return true;
             }
@@ -4070,7 +4148,7 @@ async function restartProfileXray(profileId, proc, reason) {
             proc.xrayProcess = null;
             proc.xrayPid = null;
         }
-        await forceKill(child.pid);
+        if (!hasChildExited(child)) await forceKill(child.pid);
         if (attempt < 3) await sleep(250);
     }
 
@@ -4080,23 +4158,20 @@ async function restartProfileXray(profileId, proc, reason) {
 
 async function recoverProfileProxy(profileId, reason = 'runtime-health-check') {
     const proc = activeProcesses[profileId];
-    if (!proc || proc.stopping || proc.recoveringProxy || !proc.localPort || !proc.xrayConfigPath) {
+    if (!proc || !canRecoverProfile(profileId, proc) || !proc.localPort || !proc.xrayConfigPath) {
         return false;
     }
+    if (proc.recoveringProxy) return proc.recoveringProxy;
 
-    proc.recoveringProxy = true;
-    try {
+    proc.recoveringProxy = (async () => {
         const health = await waitForSocksProxyUsable(proc.localPort, 4500, 1200, proc.xrayProcess);
+        if (!canRecoverProfile(profileId, proc)) return false;
         if (health.success) return true;
-        if (activeProcesses[profileId] !== proc || proc.stopping || !isBrowserConnected(proc.browser)) {
-            return false;
-        }
 
         console.warn(`[Xray Recovery] ${profileId}: proxy unhealthy after ${reason}: ${health.msg || 'unknown'}`);
-        return await restartProfileXray(profileId, proc, reason);
-    } finally {
-        proc.recoveringProxy = false;
-    }
+        return restartProfileXray(profileId, proc, reason);
+    })().finally(() => { proc.recoveringProxy = null; });
+    return proc.recoveringProxy;
 }
 
 function initializeProxyRecoveryMonitor() {
@@ -4105,7 +4180,8 @@ function initializeProxyRecoveryMonitor() {
         if (resumeTimer) clearTimeout(resumeTimer);
         resumeTimer = setTimeout(() => {
             resumeTimer = null;
-            for (const profileId of Object.keys(activeProcesses)) {
+            for (const [profileId, proc] of Object.entries(activeProcesses)) {
+                void reconnectProfileBrowser(profileId, proc);
                 recoverProfileProxy(profileId, reason).catch((error) => {
                     console.error(`[Xray Recovery] ${profileId}: ${error?.message || error}`);
                 });
@@ -4139,21 +4215,7 @@ const DEFAULT_PROXY_PROBE_TARGETS = [
     { url: 'https://www.google.com/generate_204', expectedStatus: 204 }
 ];
 
-const HARD_PROXY_PROBE_PATTERNS = [
-    /\bECONNRESET\b/i,
-    /\bECONNREFUSED\b/i,
-    /\bENETUNREACH\b/i,
-    /\bEHOSTUNREACH\b/i,
-    /\bECONNABORTED\b/i,
-    /\bEPIPE\b/i,
-    /\bEPROTO\b/i,
-    /\bERR_SSL\b/i,
-    /\bTLSV1_ALERT\b/i,
-    /\bUNEXPECTED_EOF\b/i,
-    /\bHTTP 4\d\d\b/i,
-    /\bHTTP 5\d\d\b/i,
-    /returned HTTP\s+[45]\d\d/i
-];
+const PROXY_STARTUP_PROBE_TIMEOUT_MS = 5000;
 
 function normalizeProxyProbeTarget(target) {
     if (!target) return null;
@@ -4172,71 +4234,30 @@ function createProbeHttpStatusMessage(target, statusCode) {
     return `${target.url} returned HTTP ${statusCode}`;
 }
 
-function isWarmupLikeProbeMessage(msg = '') {
-    const text = String(msg || '').trim();
-    if (!text) return false;
-    if (HARD_PROXY_PROBE_PATTERNS.some((pattern) => pattern.test(text))) {
-        return false;
-    }
-    return /\bTIMEOUT\b/i.test(text)
-        || /timed out/i.test(text)
-        || /Proxy not ready/i.test(text)
-        || /No socket/i.test(text)
-        || /Request timeout/i.test(text);
-}
+async function waitForProxyChainReady(socksPort, processRef, deadline) {
+    const finished = new AbortController();
+    const signal = AbortSignal.any([deadline, finished.signal]);
+    const onExit = (code, signalCode) => {
+        finished.abort(new Error(`Xray exited during proxy probe (${signalCode || `code: ${code}`})`));
+    };
+    const onError = (error) => {
+        finished.abort(new Error(`Xray could not start (${error.code || 'spawn failed'})`));
+    };
+    if (!processRef.pid) return { success: false, msg: 'Xray could not start' };
+    if (hasChildExited(processRef)) onExit(processRef.exitCode, processRef.signalCode);
+    processRef.once('exit', onExit);
+    processRef.once('error', onError);
 
-function shouldRetryProxyProbe(details = [], msg = '') {
-    if (Array.isArray(details) && details.length > 0) {
-        let sawRetryableFailure = false;
-        for (const detail of details) {
-            if (!isWarmupLikeProbeMessage(detail?.msg || '')) {
-                return false;
-            }
-            sawRetryableFailure = true;
-        }
-        return sawRetryableFailure;
-    }
-    return isWarmupLikeProbeMessage(msg);
-}
-
-async function startPreProxyHealthCheck(url) {
-    if (!url) return null;
     try {
-        return await runProxyLatencyTest(url);
-    } catch (err) {
-        return { success: false, msg: err?.message || String(err || 'Unknown error') };
+        const result = await measureSocksConnectLatency(socksPort, PROXY_STARTUP_PROBE_TIMEOUT_MS, null, signal);
+        if (finished.signal.aborted) return { success: false, msg: finished.signal.reason.message };
+        return result;
+    } finally {
+        processRef.off('exit', onExit);
+        processRef.off('error', onError);
+        // Once any target succeeds, the other probes are no longer needed.
+        finished.abort();
     }
-}
-
-async function waitForProxyChainReady(socksPort, processRef = null, options = {}) {
-    const fastReadyTimeoutMs = Number.isFinite(options.fastReadyTimeoutMs) ? options.fastReadyTimeoutMs : 2600;
-    const fastProbeTimeoutMs = Number.isFinite(options.fastProbeTimeoutMs) ? options.fastProbeTimeoutMs : 1000;
-    const slowReadyTimeoutMs = Number.isFinite(options.slowReadyTimeoutMs) ? options.slowReadyTimeoutMs : 7000;
-    const slowProbeTimeoutMs = Number.isFinite(options.slowProbeTimeoutMs) ? options.slowProbeTimeoutMs : 2200;
-    const targets = Array.isArray(options.targets) ? options.targets : null;
-
-    const fastResult = await waitForSocksProxyUsable(
-        socksPort,
-        fastReadyTimeoutMs,
-        fastProbeTimeoutMs,
-        processRef,
-        { targets }
-    );
-    if (fastResult.success) {
-        return { ...fastResult, phase: 'fast' };
-    }
-    if (!shouldRetryProxyProbe(fastResult.details, fastResult.msg)) {
-        return { ...fastResult, phase: 'fast' };
-    }
-
-    const slowResult = await waitForSocksProxyUsable(
-        socksPort,
-        slowReadyTimeoutMs,
-        slowProbeTimeoutMs,
-        processRef,
-        { targets }
-    );
-    return { ...slowResult, phase: 'slow' };
 }
 
 function createProxyStartupError(profileName, reason, xrayLogPath, lang = 'cn') {
@@ -4280,10 +4301,10 @@ async function waitForSocksProxyUsable(socksPort, timeoutMs = 4500, connectTimeo
         : null;
 
     while (Date.now() - start < timeoutMs) {
-        if (processRef && processRef.exitCode !== null) {
+        if (hasChildExited(processRef)) {
             return {
                 success: false,
-                msg: `xray exited before proxy became usable (code: ${processRef.exitCode})`,
+                msg: `xray exited before proxy became usable (${processRef.signalCode || `code: ${processRef.exitCode}`})`,
                 details: lastDetails
             };
         }
@@ -4303,7 +4324,30 @@ function createProbeTimeoutMessage(target, timeoutMs, stage = 'connect') {
     return `${target.host}:${target.port} ${stage} timeout after ${timeoutMs}ms`;
 }
 
-async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTargets = null) {
+async function connectProbeSocket(socksPort, host, port, signal) {
+    signal.throwIfAborted();
+    const socket = net.connect({ host: '127.0.0.1', port: socksPort });
+    const abortSocket = () => socket.destroy();
+    signal.addEventListener('abort', abortSocket, { once: true });
+    socket.once('close', () => signal.removeEventListener('abort', abortSocket));
+    try {
+        await once(socket, 'connect', { signal });
+        await SocksClient.createConnection({
+            command: 'connect',
+            proxy: { type: 5, host: '127.0.0.1', port: socksPort },
+            destination: { host, port },
+            existing_socket: socket,
+            timeout: PROXY_STARTUP_PROBE_TIMEOUT_MS
+        });
+        signal.throwIfAborted();
+        return socket;
+    } catch (error) {
+        socket.destroy();
+        throw error;
+    }
+}
+
+async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTargets = null, signal) {
     const targets = Array.isArray(customTargets) && customTargets.length > 0
         ? customTargets.map((target) => normalizeProxyProbeTarget(target)).filter(Boolean)
         : DEFAULT_PROXY_PROBE_TARGETS.map((target) => ({ ...target }));
@@ -4312,12 +4356,30 @@ async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTar
         const start = process.hrtime.bigint();
         let req = null;
         let res = null;
+        let socket = null;
+        let stage = 'request';
         try {
-            const agent = await createSocksProxyAgent(`socks5h://127.0.0.1:${socksPort}`);
             const targetUrl = new URL(target.url);
+            let connection;
+            if (signal) {
+                const host = targetUrl.hostname.replace(/^\[|\]$/g, '');
+                stage = 'socks';
+                socket = await connectProbeSocket(socksPort, host, Number(targetUrl.port) || 443, signal);
+                stage = 'tls';
+                connection = {
+                    signal,
+                    createConnection: () => tls.connect({
+                        socket,
+                        host,
+                        servername: net.isIP(host) ? undefined : host
+                    }).once('secureConnect', () => { stage = 'http'; })
+                };
+            } else {
+                connection = { agent: await createSocksProxyAgent(`socks5h://127.0.0.1:${socksPort}`) };
+            }
             const latency = await new Promise((resolve, reject) => {
                 req = https.get(targetUrl, {
-                    agent,
+                    ...connection,
                     headers: {
                         'User-Agent': 'GeekEZ-Browser/1.0',
                         'Accept': '*/*',
@@ -4338,15 +4400,12 @@ async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTar
                     resolve(Math.max(1, Math.round(requestLatency)));
                 });
 
-                req.setTimeout(timeoutMs, () => {
+                if (!signal) req.setTimeout(timeoutMs, () => {
                     const err = new Error(createProbeTimeoutMessage(targetUrl, timeoutMs, 'request'));
                     err.stage = 'request';
                     req.destroy(err);
                 });
-                req.once('error', (err) => {
-                    err.stage = err.stage || 'request';
-                    reject(err);
-                });
+                req.once('error', reject);
             });
 
             return {
@@ -4355,18 +4414,31 @@ async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTar
                 target: targetUrl.host
             };
         } catch (err) {
+            const failure = signal?.aborted ? signal.reason : err;
             return {
                 success: false,
                 target: target?.url || 'unknown target',
-                stage: err?.stage || 'request',
-                msg: err?.code || err?.message || 'Connect failed',
+                stage: err?.stage || stage,
+                msg: failure?.code && typeof failure.code === 'string' ? failure.code : failure?.message || 'Connect failed',
                 elapsedMs: Number(process.hrtime.bigint() - start) / 1e6
             };
         } finally {
             try { res?.destroy(); } catch (e) { }
             try { req?.destroy(); } catch (e) { }
+            socket?.destroy();
         }
     };
+
+    const probeWithRetry = async (target) => {
+        const result = await probeTarget(target);
+        if (!signal || signal.aborted || result.success ||
+            !/^(ECONNRESET|EPIPE|Socks5 proxy rejected connection - Failure)$/.test(result.msg)) return result;
+        // A transient upstream failure can occur while Xray is warming up.
+        await delay(200, undefined, { signal }).catch(() => {});
+        return signal.aborted ? result : probeTarget(target);
+    };
+
+    if (!targets.length) return { success: false, msg: 'No proxy probe targets configured', details: [] };
 
     return await new Promise((resolve) => {
         const failures = new Array(targets.length);
@@ -4374,7 +4446,7 @@ async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTar
         let settled = false;
 
         targets.forEach((target, index) => {
-            probeTarget(target).then((result) => {
+            probeWithRetry(target).then((result) => {
                 if (settled) return;
 
                 if (result.success) {
@@ -4403,7 +4475,7 @@ async function measureSocksConnectLatency(socksPort, timeoutMs = 4000, customTar
     });
 }
 
-async function runProxyLatencyTest(proxyStr) {
+async function runProxyLatencyTest(proxyStr, { signal } = {}) {
     let outbound;
     try {
         outbound = parseProxyLink(proxyStr, "proxy_test");
@@ -4414,6 +4486,7 @@ async function runProxyLatencyTest(proxyStr) {
     let tempConfigDir;
     let xrayProcess = null;
     try {
+        signal?.throwIfAborted();
         const tempPort = await getAvailablePort();
         tempConfigDir = await fs.mkdtemp(path.join(app.getPath('userData'), 'proxy-test-'));
         const tempConfigPath = path.join(tempConfigDir, 'config.json');
@@ -4436,6 +4509,7 @@ async function runProxyLatencyTest(proxyStr) {
         };
         await fs.writeJson(tempConfigPath, config);
 
+        signal?.throwIfAborted();
         xrayProcess = spawn(BIN_PATH, ['-c', tempConfigPath], { cwd: BIN_DIR, env: { ...process.env, 'XRAY_LOCATION_ASSET': RESOURCES_BIN }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
         xrayProcess.stdout.resume();
         xrayProcess.stderr.resume();
@@ -4445,13 +4519,16 @@ async function runProxyLatencyTest(proxyStr) {
         });
         const startupError = await Promise.race([
             processStopped,
-            waitForLocalPortReady(tempPort, 1500).then(ready => ready ? null : 'Xray SOCKS port did not become ready')
+            waitForLocalPortReady(tempPort, 1500, { signal, processRef: xrayProcess })
+                .then(ready => ready ? null : 'Xray SOCKS port did not become ready')
         ]);
         if (startupError) {
             return { success: false, msg: startupError };
         }
 
-        return await measureSocksConnectLatency(tempPort, 4000);
+        return signal
+            ? await waitForProxyChainReady(tempPort, xrayProcess, signal)
+            : await measureSocksConnectLatency(tempPort, 4000);
     } catch (err) {
         return { success: false, msg: err.message };
     } finally {
@@ -5688,36 +5765,16 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
         refreshTrayMenu().catch(() => { });
     };
 
-    if (activeProcesses[profileId]) {
-        const proc = activeProcesses[profileId];
-        if (isBrowserConnected(proc.browser)) {
-            try {
-                const targets = await proc.browser.targets();
-                const pageTarget = targets.find(t => t.type() === 'page');
-                if (pageTarget) {
-                    const page = await pageTarget.page();
-                    if (page) {
-                        const session = await pageTarget.createCDPSession();
-                        const { windowId } = await session.send('Browser.getWindowForTarget');
-                        await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-                        setTimeout(async () => {
-                            try { await session.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }); } catch (e) { }
-                        }, 100);
-                        await page.bringToFront();
-                    }
-                }
-                return "环境已唤醒";
-            } catch (e) {
-                await forceKill(proc.xrayPid);
-                delete activeProcesses[profileId];
-                clearProfileRuntimeLanguageState(profileId);
-            }
-        } else {
-            await forceKill(proc.xrayPid);
-            delete activeProcesses[profileId];
-            clearProfileRuntimeLanguageState(profileId);
+    const running = activeProcesses[profileId];
+    if (running) {
+        const focused = await focusRunningProfileWindow(profileId);
+        if (activeProcesses[profileId] === running && hasChildExited(running.browserProcess)) {
+            await stopRunningProfile(profileId);
         }
-        if (activeProcesses[profileId]) return "环境已唤醒";
+        if (activeProcesses[profileId]) {
+            if (focused) return launchLanguage === 'en' ? 'Profile window activated' : '环境已唤醒';
+            return launchLanguage === 'en' ? 'Profile is still running' : '环境仍在运行';
+        }
     }
 
     if (launchingProfiles.has(profileId)) {
@@ -5861,39 +5918,6 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
             const upstreamProxy = useDirectNetwork ? activePreProxy?.url : profile.proxyStr;
             const chainedPreProxy = useDirectNetwork ? null : finalPreProxyConfig;
             logFd = fs.openSync(xrayLogPath, 'a');
-            const preProxyLabel = activePreProxy?.remark || activePreProxy?.name || activePreProxy?.id || '';
-            const preProxyCheckPromise = activePreProxy?.url
-                ? startPreProxyHealthCheck(activePreProxy.url)
-                : null;
-            const throwPreProxyCheckError = (preProxyCheck) => {
-                updateLaunchProgress(
-                    56,
-                    launchLanguage === 'en'
-                        ? `Checking pre-proxy node${preProxyLabel ? ` [${preProxyLabel}]` : ''}...`
-                        : `正在检测前置代理节点${preProxyLabel ? ` [${preProxyLabel}]` : ''}...`,
-                    true,
-                    { step: 5, profileName: progressProfileName }
-                );
-                throw createPreProxyStartupError(
-                    profile.name,
-                    activePreProxy?.remark || activePreProxy?.name || '',
-                    preProxyCheck?.msg || 'pre-proxy unavailable',
-                    uiLang
-                );
-            };
-            const awaitWithPreProxyPriority = async (stepPromise) => {
-                if (!preProxyCheckPromise) return await stepPromise;
-                const taggedStepPromise = Promise.resolve(stepPromise).then((value) => ({ type: 'step', value }));
-                const taggedPreProxyPromise = preProxyCheckPromise.then((result) => ({ type: 'pre', result }));
-                const first = await Promise.race([taggedStepPromise, taggedPreProxyPromise]);
-                if (first.type === 'pre') {
-                    if (!first.result?.success) {
-                        throwPreProxyCheckError(first.result);
-                    }
-                    return await stepPromise;
-                }
-                return first.value;
-            };
             let xrayLaunchStartedAt = 0;
             const readyTimeoutMs = 2500;
             const maxBindAttempts = 3;
@@ -5913,16 +5937,12 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
                     true,
                     { step: 4, profileName: progressProfileName }
                 );
-                const ready = await awaitWithPreProxyPriority(waitForLocalPortReady(localPort, readyTimeoutMs));
+                const ready = xrayProcess.pid && await waitForLocalPortReady(localPort, readyTimeoutMs, { processRef: xrayProcess });
                 if (ready) {
                     await sleep(100);
-                    if (xrayProcess.exitCode === null) break;
+                    if (!hasChildExited(xrayProcess)) break;
                 }
 
-                const exitCode = xrayProcess.exitCode;
-                const reason = exitCode !== null
-                    ? `xray exited before ready (code: ${exitCode})`
-                    : `xray socks port ${localPort} not ready within ${readyTimeoutMs}ms`;
                 const attemptLog = readFileSinceSafe(xrayLogPath, logOffset);
                 if (attempt < maxBindAttempts && isXrayLocalBindFailure(attemptLog, localPort)) {
                     console.warn(`[Xray Launch Retry] local port ${localPort} bind failed; allocating another TCP/UDP port`);
@@ -5931,15 +5951,19 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
                     await sleep(150);
                     continue;
                 }
+                const reason = !xrayProcess.pid
+                    ? 'Xray could not start'
+                    : hasChildExited(xrayProcess)
+                        ? `xray exited before ready (${xrayProcess.signalCode || `code: ${xrayProcess.exitCode}`})`
+                        : `xray socks port ${localPort} not ready within ${readyTimeoutMs}ms`;
                 throw createProxyStartupError(profile.name, reason, xrayLogPath, uiLang);
             }
 
-            // Xray may bind the local SOCKS port before the upstream proxy chain is fully usable.
-            // Chained pre-proxy setups need a bit more warm-up budget before the first probe.
+            // Xray may bind its local SOCKS port before the upstream route is ready.
             const minWarmupMs = activePreProxy ? 1200 : 300;
             const remainingWarmupMs = minWarmupMs - (Date.now() - xrayLaunchStartedAt);
             if (remainingWarmupMs > 0) {
-                await awaitWithPreProxyPriority(new Promise((resolve) => setTimeout(resolve, remainingWarmupMs)));
+                await sleep(remainingWarmupMs);
             }
 
             updateLaunchProgress(
@@ -5950,28 +5974,16 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
                 true,
                 { step: 5, profileName: progressProfileName }
             );
-            const proxyUsable = await awaitWithPreProxyPriority(
-                waitForProxyChainReady(
-                    localPort,
-                    xrayProcess,
-                    activePreProxy?.url
-                        ? {
-                            fastReadyTimeoutMs: 2600,
-                            fastProbeTimeoutMs: 1000,
-                            slowReadyTimeoutMs: 4200,
-                            slowProbeTimeoutMs: 1800
-                        }
-                        : {
-                            fastReadyTimeoutMs: 2200,
-                            fastProbeTimeoutMs: 900,
-                            slowReadyTimeoutMs: 2600,
-                            slowProbeTimeoutMs: 1400
-                        }
-                )
-            );
+            const deadline = AbortSignal.timeout(PROXY_STARTUP_PROBE_TIMEOUT_MS);
+            const proxyUsable = await waitForProxyChainReady(localPort, xrayProcess, deadline);
             if (!proxyUsable.success) {
-                const probeSummary = summarizeProbeDetails(proxyUsable.details, 3);
-                if (activePreProxy?.url) {
+                const reason = summarizeProbeDetails(proxyUsable.details, 3) || proxyUsable.msg;
+                const preProxyLabel = activePreProxy?.remark || activePreProxy?.name || activePreProxy?.id || '';
+                if (useDirectNetwork && activePreProxy && !hasChildExited(xrayProcess)) {
+                    throw createPreProxyStartupError(profile.name, preProxyLabel, reason, uiLang);
+                }
+                // Diagnose the pre-proxy only after the full chain fails, using the remaining time.
+                if (chainedPreProxy && !deadline.aborted && !hasChildExited(xrayProcess)) {
                     updateLaunchProgress(
                         56,
                         launchLanguage === 'en'
@@ -5980,17 +5992,15 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
                         true,
                         { step: 5, profileName: progressProfileName }
                     );
-                    const preProxyCheck = preProxyCheckPromise
-                        ? await preProxyCheckPromise
-                        : await startPreProxyHealthCheck(activePreProxy.url);
-                    if (!preProxyCheck.success) {
-                        throwPreProxyCheckError(preProxyCheck);
+                    const preProxyCheck = await runProxyLatencyTest(activePreProxy.url, { signal: deadline });
+                    if (!preProxyCheck.success && preProxyCheck.details?.length && !deadline.aborted) {
+                        throw createPreProxyStartupError(profile.name, preProxyLabel, preProxyCheck.msg, uiLang);
                     }
                 }
 
                 throw createProxyStartupError(
                     profile.name,
-                    probeSummary || proxyUsable.msg || 'proxy chain not usable after startup',
+                    reason || 'proxy chain not usable after startup',
                     xrayLogPath,
                     uiLang
                 );
@@ -6412,13 +6422,13 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
             } catch (e) { }
         };
 
-        browser.on('targetcreated', async (target) => {
-            if (target.type() !== 'page') return;
-            try {
-                const page = await target.page();
-                await handlePageCreated(page);
-            } catch (e) { }
-        });
+        const watchBrowserPages = (connection, onPage) => {
+            connection.on('targetcreated', async (target) => {
+                if (target.type() !== 'page') return;
+                try { await onPage(await target.page()); } catch (e) { }
+            });
+        };
+        watchBrowserPages(browser, handlePageCreated);
 
         try {
             const startupPages = await browser.pages();
@@ -6451,23 +6461,67 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
         }
 
         const passkeyRuntime = passkeyRuntimes.get(profileId);
-        passkeyRuntime.manager = await createPasskeyManager({
-            browser,
+        const createBrowserPasskeyManager = (connection) => createPasskeyManager({
+            browser: connection,
             readStore: () => readPasskeyStore(profileId),
             writeStore: store => writePasskeyStore(profileId, store),
             onChange: () => configSync?.schedule()
         });
+        passkeyRuntime.manager = await createBrowserPasskeyManager(browser);
 
-        activeProcesses[profileId] = {
+        // Windows needs a CDP timezone override because V8 uses the Win32 API there.
+        const targetTimezone = runtimeFingerprint?.timezone;
+        const installWindowsTimezoneOverride = async (connection) => {
+            if (process.platform !== 'win32' || !targetTimezone ||
+                isAutoTimezoneValue(targetTimezone) || isNoOverrideValue(targetTimezone)) return;
+            const applyTimezone = async (page) => {
+                if (page) await page.emulateTimezone(targetTimezone).catch(() => {});
+            };
+            try {
+                for (const page of await connection.pages()) await applyTimezone(page);
+                watchBrowserPages(connection, applyTimezone);
+            } catch (e) {
+                console.error('CDP timezone override failed:', e.message);
+            }
+        };
+        await installWindowsTimezoneOverride(browser);
+
+        const restoreBrowserRuntime = async (connection) => {
+            await passkeyRuntime.manager?.close();
+            passkeyRuntime.manager = null;
+            await installWorkerFingerprint(connection, profile.fingerprint, isGoogleAuthLikeUrl, { injectExistingWorkers: false });
+            watchBrowserPages(connection, applyPageOverrides);
+            for (const page of await connection.pages()) await applyPageOverrides(page);
+            passkeyRuntime.manager = await createBrowserPasskeyManager(connection);
+            await installWindowsTimezoneOverride(connection);
+        };
+
+        const browserProcess = browser.process();
+        if (!browserProcess?.pid || hasChildExited(browserProcess)) throw new Error('Chromium exited during startup');
+        const proc = {
             xrayPid: xrayProcess ? xrayProcess.pid : null,
             xrayProcess,
             xrayConfigPath,
             localPort,
             browser,
+            browserProcess,
+            launchedBrowser: browser,
+            restoreBrowserRuntime,
+            userDataDir,
             logFd,
-            recoveringProxy: false,
+            recoveringProxy: null,
             stopping: false
         };
+        activeProcesses[profileId] = proc;
+        browserProcess.once('exit', (code, signal) => {
+            if (activeProcesses[profileId] !== proc) return;
+            console.log(`[Browser Recovery] ${profileId}: Chromium exited (code=${code}, signal=${signal || 'none'})`);
+            void stopRunningProfile(profileId).catch((error) => {
+                console.error(`[Browser Recovery] ${profileId}: cleanup failed (${error.name})`);
+            });
+        });
+        watchProfileBrowserConnection(profileId, proc, browser);
+        if (!isBrowserConnected(browser)) void reconnectProfileBrowser(profileId, proc);
         if (xrayProcess) attachXrayExitRecovery(profileId, xrayProcess);
         launchingProfiles.delete(profileId);
         updateLaunchProgress(
@@ -6477,77 +6531,8 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
             { step: 10, profileName: progressProfileName }
         );
         setTimeout(() => emitProfileLaunchProgress(sender, { visible: false }), 500);
-        sender.send('profile-status', { id: profileId, status: 'running' });
+        try { sender.send('profile-status', { id: profileId, status: 'running' }); } catch (e) { }
         refreshTrayMenu().catch(() => { });
-
-        // CDP Timezone Override (Windows only)
-        // On macOS/Linux, TZ env var changes V8's timezone natively.
-        // On Windows, V8 ignores TZ and uses Win32 API, so we use CDP instead.
-        // This changes V8's internal timezone at the engine level - all Date methods
-        // (toString, getTimezoneOffset, getHours, etc.) and Intl APIs work correctly.
-        const targetTimezone = runtimeFingerprint?.timezone;
-        if (process.platform === 'win32' &&
-            targetTimezone &&
-            !isAutoTimezoneValue(targetTimezone) &&
-            !isNoOverrideValue(targetTimezone)) {
-            try {
-                const pages = await browser.pages();
-                for (const page of pages) {
-                    try { await page.emulateTimezone(targetTimezone); } catch (e) { }
-                }
-                browser.on('targetcreated', async (target) => {
-                    if (target.type() === 'page') {
-                        try {
-                            const page = await target.page();
-                            if (page) await page.emulateTimezone(targetTimezone);
-                        } catch (e) { }
-                    }
-                });
-            } catch (e) {
-                console.error('CDP timezone override failed:', e.message);
-            }
-        }
-
-        browser.on('disconnected', async () => {
-            try {
-                await passkeyRuntime.manager?.close();
-                if (passkeyRuntimes.get(profileId) === passkeyRuntime) passkeyRuntimes.delete(profileId);
-            } catch (failure) {
-                passkeyRuntime.storageError = true;
-                passkeyRuntime.apiRevoked = true;
-                void dialog.showMessageBox({ type: 'error', title: 'GeekEZ Guard', message: '环境 Passkey 数据保存失败，请勿切换终端', detail: '待保存数据仍保留在当前主体内存中，请修复磁盘问题后重新启动环境。' });
-            }
-            if (activeProcesses[profileId]?.browser === browser) {
-                const proc = activeProcesses[profileId];
-                proc.stopping = true;
-                const pid = proc.xrayPid;
-                const logFd = proc.logFd;
-
-                // 关闭日志文件描述符
-                if (logFd !== undefined) {
-                    try {
-                        fs.closeSync(logFd);
-                    } catch (e) { }
-                }
-
-                delete activeProcesses[profileId];
-                clearProfileRuntimeLanguageState(profileId);
-                await forceKill(pid);
-
-                // 性能优化：清理缓存文件，节省磁盘空间
-                try {
-                    const cacheDir = path.join(userDataDir, 'Default', 'Cache');
-                    const codeCacheDir = path.join(userDataDir, 'Default', 'Code Cache');
-                    if (fs.existsSync(cacheDir)) await fs.emptyDir(cacheDir);
-                    if (fs.existsSync(codeCacheDir)) await fs.emptyDir(codeCacheDir);
-                } catch (e) {
-                    // 忽略清理错误
-                }
-
-                if (!sender.isDestroyed()) sender.send('profile-status', { id: profileId, status: 'stopped' });
-                refreshTrayMenu().catch(() => { });
-            }
-        });
 
         return switchMsg;
     } catch (err) {

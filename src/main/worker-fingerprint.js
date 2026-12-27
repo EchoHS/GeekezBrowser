@@ -356,7 +356,7 @@ function getWorkerInjectScript(fp = {}) {
     return '(function() { const applyCanvasNoise = ' + applyStableCanvasNoise.toString() + '; (' + workerPatch.toString() + ')(' + JSON.stringify(payload) + '); })();';
 }
 
-async function installWorkerFingerprint(browser, fingerprint, shouldSkipUrl = () => false) {
+async function installWorkerFingerprint(browser, fingerprint, shouldSkipUrl = () => false, { injectExistingWorkers = true } = {}) {
     const root = await browser.target().createCDPSession();
     const expression = getWorkerInjectScript(fingerprint);
     const pending = new Set();
@@ -381,7 +381,8 @@ async function installWorkerFingerprint(browser, fingerprint, shouldSkipUrl = ()
             await session.send('Target.setAutoAttach', {
                 autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: childFilter
             });
-            if (workerTypes.has(targetInfo.type)) {
+            // Reconnecting attaches to existing Workers again. Their JavaScript wrappers survive the old CDP session.
+            if (workerTypes.has(targetInfo.type) && (injectExistingWorkers || waitingForDebugger)) {
                 const owner = ownerId
                     ? (await root.send('Target.getTargetInfo', { targetId: ownerId })).targetInfo
                     : targetInfo;
