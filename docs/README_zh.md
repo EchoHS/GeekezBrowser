@@ -18,8 +18,8 @@
 
 <table>
 <tr>
-<td width="180"><a href="https://www.rapidproxy.io/?code=6NW9VJ8GK"><img src="https://browser.geekez.net/assets/rapidproxy-sponsor.png" alt="RapidProxy" width="150"></a></td>
-<td>感谢 <a href="https://www.rapidproxy.io/?code=6NW9VJ8GK">RapidProxy</a> 对本项目的赞助！RapidProxy 提供覆盖 200 多个国家和地区的 9000 万+ 住宅 IP，支持智能轮换、精准地理定位和高并发。轮换住宅代理低至 $0.55/GB 且流量不过期，静态住宅 IP 仅需 $5/IP/月。RapidProxy 支持 HTTP/HTTPS/SOCKS5 协议，适用于网页抓取、AI 数据采集、SEO 监测和电商研究。使用优惠码 <b>RAPID10</b> 可享 9 折并开始免费试用。</td>
+<td width="180"><a href="https://proxylane.dev/go/geekez-gh"><img src="https://browser.geekez.net/assets/proxylane-sponsor.png" alt="ProxyLane" width="150"></a></td>
+<td>感谢 <a href="https://proxylane.dev/go/geekez-gh">ProxyLane</a> 对本项目的赞助！ProxyLane 提供独享原生静态 ISP IP，低至 $4.90/IP/月（不限流量，实测 40+ Mbps），以及覆盖 195 个国家/地区的 98.7% Scamalytics 低风险住宅代理与 4G/5G 移动代理，支持单行配置 72 小时粘性会话且流量不过期。全面支持 HTTP/HTTPS/SOCKS5 协议及 GeekEZ 前置代理链，适用于跨境电商、社媒运营与 AI 多账号环境。使用优惠码 <b>GEEKEZ30</b> 所有代理套餐均可享 7 折优惠。</td>
 </tr>
 </table>
 

@@ -18,8 +18,8 @@
 
 <table>
 <tr>
-<td width="180"><a href="https://www.rapidproxy.io/?code=6NW9VJ8GK"><img src="https://browser.geekez.net/assets/rapidproxy-sponsor.png" alt="RapidProxy" width="150"></a></td>
-<td>Thanks to <a href="https://www.rapidproxy.io/?code=6NW9VJ8GK">RapidProxy</a> for sponsoring this project! RapidProxy delivers 90M+ residential IPs across 200+ countries and regions, with smart rotation, precise geo-targeting, and high concurrency. Rotating residential proxies start at $0.55/GB with non-expiring traffic, while static residential IPs cost $5/IP/month. Supporting HTTP/HTTPS/SOCKS5, RapidProxy is ideal for web scraping, AI data collection, SEO monitoring, and e-commerce research. Use promo code <b>RAPID10</b> for 10% off and start your free trial.</td>
+<td width="180"><a href="https://proxylane.dev/go/geekez-gh"><img src="https://browser.geekez.net/assets/proxylane-sponsor.png" alt="ProxyLane" width="150"></a></td>
+<td>Thanks to <a href="https://proxylane.dev/go/geekez-gh">ProxyLane</a> for sponsoring this project! ProxyLane provides dedicated native static ISP IPs from $4.90/IP/month (unlimited bandwidth, 40+ Mbps verified) and 98.7% Scamalytics low-risk residential &amp; 4G/5G mobile proxies across 195 countries with 1-line 72h sticky sessions and non-expiring traffic. Supports HTTP/HTTPS/SOCKS5 and GeekEZ pre-proxy chains for cross-border e-commerce, social, and AI multi-account profiles. Use code <b>GEEKEZ30</b> for 30% off all proxy plans.</td>
 </tr>
 </table>
 
