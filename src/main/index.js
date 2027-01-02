@@ -1,7 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, screen, shell, Tray, Menu, nativeImage, powerMonitor, safeStorage, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs-extra');
-const { spawn, exec, execSync } = require('child_process');
+const { spawn, exec, execFile, execSync } = require('child_process');
 const { once } = require('events');
 const { setTimeout: delay } = require('timers/promises');
 const puppeteer = require('puppeteer'); // 使用原生 puppeteer，不带 extra
@@ -15,6 +15,10 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { promisify } = require('util');
 const chromiumLocator = require('./chromium-path');
+const {
+    runtimePaths, recoverRuntimeFiles, missingRuntimes, pendingRuntimes, migrateRuntimes, installRuntime,
+    checkNetwork, githubDownloadUrl
+} = require('./runtime-install');
 const { CLOSE_BEHAVIOR, decideCloseAction, normalizeCloseBehavior } = require('./close-behavior');
 const { fetchLatestGitHubReleaseInfo } = require('./release-check');
 const xrayRelease = require('./xray-assets');
@@ -99,16 +103,15 @@ import guardBackground from './guard/background.js?raw';
 import guardPasswordContent from './guard/content-passwords.js?raw';
 import guardPopupHtml from './guard/popup.html?raw';
 import guardPopupScript from './guard/popup.js?raw';
+import runtimeSetupHtml from './runtime-setup.html?raw';
 
 const isDev = !app.isPackaged;
-const RESOURCES_BIN = isDev ? path.join(app.getAppPath(), 'resources', 'bin') : path.join(process.resourcesPath, 'bin');
-// Use platform+arch specific directory for xray binary
-const PLATFORM_ARCH = `${process.platform}-${process.arch}`; // e.g., darwin-arm64, darwin-x64, win32-x64
-const BIN_DIR = path.join(RESOURCES_BIN, PLATFORM_ARCH);
-const BIN_PATH = path.join(BIN_DIR, process.platform === 'win32' ? 'xray.exe' : 'xray');
-// Fallback to old location for backward compatibility
-const BIN_DIR_LEGACY = RESOURCES_BIN;
-const BIN_PATH_LEGACY = path.join(BIN_DIR_LEGACY, process.platform === 'win32' ? 'xray.exe' : 'xray');
+const managedRuntime = runtimePaths(app.getPath('userData'));
+const RESOURCES_BIN = isDev ? path.join(app.getAppPath(), 'resources', 'bin') : managedRuntime.bin;
+const BIN_DIR = path.join(RESOURCES_BIN, managedRuntime.target);
+const BIN_PATH = path.join(BIN_DIR, managedRuntime.exe);
+let runtimeReady = isDev;
+let runtimeSetupWindow;
 
 // 自定义数据目录支持
 const APP_CONFIG_FILE = path.join(app.getPath('userData'), 'app-config.json');
@@ -3114,6 +3117,10 @@ function forceKill(pid) {
 }
 
 function getChromiumPath() {
+    if (!isDev) {
+        const executable = chromiumLocator.getManagedChromiumPath(managedRuntime.puppeteer);
+        if (executable) return executable;
+    }
     const lookupContext = {};
     lookupContext.isDev = Boolean(isDev);
     lookupContext.appPath = app.getAppPath();
@@ -3200,6 +3207,13 @@ const hasUsableTrayEntry = () => {
     return Boolean(destroyed !== true);
 };
 function showMainWindow() {
+    if (!runtimeReady) {
+        if (runtimeSetupWindow && !runtimeSetupWindow.isDestroyed()) {
+            runtimeSetupWindow.show();
+            runtimeSetupWindow.focus();
+        }
+        return;
+    }
     if (!mainWindow || mainWindow.isDestroyed()) {
         createWindow();
     }
@@ -3844,7 +3858,138 @@ async function generateExtension(profilePath, fingerprint, profileName, watermar
     return extDir;
 }
 
+function legacyRuntimeSources() {
+    const sources = [
+        path.join(app.getPath('userData'), 'runtime-import'),
+        process.resourcesPath
+    ];
+    if (process.platform === 'darwin') {
+        const installedApp = 'GeekEZ Browser.app';
+        for (const directory of ['/Applications', path.join(app.getPath('home'), 'Applications')]) {
+            sources.push(path.join(directory, installedApp, 'Contents', 'Resources'));
+        }
+    }
+    if (process.env.GEEKEZ_LEGACY_RESOURCES) sources.push(path.resolve(process.env.GEEKEZ_LEGACY_RESOURCES));
+    return [...new Set(sources)];
+}
+
+async function ensurePackagedRuntimes() {
+    const english = resolveSettingsUiLanguage(readSettingsSync()) === 'en';
+    const translate = (zh, en) => english ? en : zh;
+    const hadAppData = [APP_CONFIG_FILE, PROFILES_FILE, SETTINGS_FILE].some(file => fs.existsSync(file));
+    const title = translate('准备运行内核', 'Set up browser components');
+    let downloadedRuntime = false;
+    while (!isAppQuitting) {
+        try {
+            await recoverRuntimeFiles(managedRuntime);
+            await migrateRuntimes(managedRuntime, legacyRuntimeSources());
+            const components = pendingRuntimes(managedRuntime);
+            if (!components.length && !downloadedRuntime) {
+                await fs.remove(path.join(app.getPath('userData'), 'runtime-import')).catch(() => {});
+                return true;
+            }
+            const description = hadAppData || components.length === 1
+                ? translate('正在为当前安装准备所需的运行内核。', 'Preparing the components required by this installation.')
+                : translate('检测到首次安装，正在下载 Chromium 和 Xray-core。', 'First installation detected. Downloading Chromium and Xray-core.');
+
+            if (!runtimeSetupWindow && components.length) {
+                const win = new BrowserWindow({
+                    width: 520, height: 238, resizable: false, maximizable: false, show: false,
+                    autoHideMenuBar: true,
+                    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false }
+                });
+                runtimeSetupWindow = win;
+                win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+                win.webContents.on('will-navigate', event => event.preventDefault());
+                win.on('closed', () => {
+                    runtimeSetupWindow = null;
+                    if (!runtimeReady && !isAppQuitting) app.quit();
+                });
+                await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(runtimeSetupHtml)}`);
+                win.show();
+            }
+
+            const useMirror = components.length > 0 && !(await checkNetwork());
+            if (isAppQuitting) return false;
+            for (const [index, component] of components.entries()) {
+                const name = component === 'chromium' ? 'Chromium' : 'Xray-core';
+                let lastUpdate = 0;
+                await installRuntime(component, managedRuntime, {
+                    extractZip, getXrayVersion, useMirror,
+                    report({ phase, downloaded, total }) {
+                        const win = runtimeSetupWindow;
+                        if (!win || win.isDestroyed()) return;
+                        const now = Date.now();
+                        if (phase === 'download' && downloaded > 0 && now - lastUpdate < 120) return;
+                        lastUpdate = now;
+                        const fraction = phase === 'download' && total ? Math.min(downloaded / total, 1) : null;
+                        const size = downloaded ? `${(downloaded / 1048576).toFixed(1)} MB` : '';
+                        const step = `[${index + 1}/${components.length}]`;
+                        const message = phase === 'install'
+                            ? translate(`${step} 正在安装 ${name}…`, `${step} Installing ${name}…`)
+                            : translate(`${step} 正在下载 ${name}…`, `${step} Downloading ${name}…`) +
+                                (fraction !== null ? ` ${Math.floor(fraction * 100)}%` : '') + (size ? ` · ${size}` : '');
+                        const state = { title, description, message, fraction };
+                        void win.webContents.executeJavaScript(`window.renderRuntimeSetup(${JSON.stringify(state)})`).catch(() => {});
+                    }
+                });
+                downloadedRuntime = true;
+            }
+
+            if (isAppQuitting) return false;
+            if (pendingRuntimes(managedRuntime).length) throw new Error('Runtime installation is incomplete');
+            const complete = {
+                type: 'info', title, message: translate('内核安装完成，请重启软件使用。', 'Components are ready. Restart GeekEZ Browser to continue.'),
+                buttons: [translate('重启软件', 'Restart'), translate('退出', 'Quit')], defaultId: 0, cancelId: 1
+            };
+            const { response } = runtimeSetupWindow
+                ? await dialog.showMessageBox(runtimeSetupWindow, complete)
+                : await dialog.showMessageBox(complete);
+            if (response === 0) {
+                if (process.platform === 'linux' && process.env.APPIMAGE) {
+                    app.relaunch({ execPath: process.env.APPIMAGE, args: process.argv.slice(1) });
+                } else {
+                    app.relaunch();
+                }
+            }
+            app.quit();
+            return false;
+        } catch (error) {
+            if (isAppQuitting) return false;
+            console.error('[Runtime] Setup failed:', error);
+            const canContinue = missingRuntimes(managedRuntime).length === 0;
+            const failed = {
+                type: 'error', title,
+                message: translate('运行内核准备失败。', 'Could not prepare browser components.'),
+                detail: error.message,
+                buttons: [
+                    translate('重试', 'Retry'),
+                    ...(canContinue ? [translate('继续使用现有内核', 'Continue with installed components')] : []),
+                    translate('退出', 'Quit')
+                ],
+                defaultId: 0, cancelId: canContinue ? 2 : 1
+            };
+            const { response } = runtimeSetupWindow && !runtimeSetupWindow.isDestroyed()
+                ? await dialog.showMessageBox(runtimeSetupWindow, failed)
+                : await dialog.showMessageBox(failed);
+            if (canContinue && response === 1) {
+                runtimeReady = true;
+                runtimeSetupWindow?.close();
+                return true;
+            }
+            if (response === failed.cancelId) {
+                app.quit();
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
 app.whenReady().then(async () => {
+    if (!gotSingleInstanceLock) return;
+    if (!isDev && !(await ensurePackagedRuntimes())) return;
+    runtimeReady = true;
     configSync = createProfileSync({
         app, safeStorage, ipcMain, dialog,
         paths: { DATA_PATH, PROFILES_FILE, SETTINGS_FILE, DEFAULT_PASSWORDS_FILE },
@@ -4586,7 +4731,9 @@ ipcMain.handle('set-title-bar-color', (e, colors) => {
 ipcMain.handle('check-app-update', async () => { try { const releaseInfo = await fetchLatestGitHubReleaseInfo({ owner: 'EchoHS', repo: 'GeekezBrowser', currentVersion: app.getVersion() }); if (compareVersions(releaseInfo.latestVersion, app.getVersion()) > 0) { return { update: true, remote: releaseInfo.latestVersion, url: 'https://browser.geekez.net/#downloads', notes: releaseInfo.notes }; } return { update: false }; } catch (e) { return { update: false, error: e.message }; } });
 async function checkXrayUpdateAvailable() {
     try {
-        const release = await fetchJson('https://api.github.com/repos/XTLS/Xray-core/releases/latest');
+        const useMirror = !(await checkNetwork());
+        const apiUrl = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest';
+        const release = await fetchJson(githubDownloadUrl(apiUrl, useMirror));
         if (!release || !release.tag_name) return { update: false };
 
         const remoteVersion = release.tag_name;
@@ -4604,7 +4751,9 @@ async function checkXrayUpdateAvailable() {
         return {
             update: true,
             remote: remoteVersion.replace(/^v/, ''),
-            downloadUrl: `https://gh-proxy.com/https://github.com/XTLS/Xray-core/releases/download/${remoteVersion}/${assetName}`
+            downloadUrl: githubDownloadUrl(
+                `https://github.com/XTLS/Xray-core/releases/download/${remoteVersion}/${assetName}`, useMirror
+            )
         };
     } catch (e) {
         return { update: false };
@@ -6612,24 +6761,26 @@ app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
 });
 // Helpers (Same)
-function fetchJson(url) { return new Promise((resolve, reject) => { const req = https.get(url, { headers: { 'User-Agent': 'GeekEZ-Browser' } }, (res) => { let data = ''; res.on('data', c => data += c); res.on('end', () => { try { resolve(JSON.parse(data)); } catch (e) { reject(e); } }); }); req.on('error', reject); }); }
-function getXrayVersion(binaryPath = BIN_PATH) {
-    return new Promise((resolve) => {
-        if (!binaryPath || !fs.existsSync(binaryPath)) return resolve('v0.0.0');
-        try {
-            const processRef = spawn(binaryPath, ['-version'], { windowsHide: true });
-            let output = '';
-            processRef.stdout.on('data', data => output += data.toString());
-            processRef.stderr.on('data', data => output += data.toString());
-            processRef.on('close', () => {
-                const match = output.match(/Xray\s+v?(\d+\.\d+\.\d+)/i);
-                resolve(match ? `v${match[1]}` : 'v0.0.0');
-            });
-            processRef.on('error', () => resolve('v0.0.0'));
-        } catch (e) {
-            resolve('v0.0.0');
-        }
+async function fetchJson(url) {
+    const response = await fetch(url, {
+        headers: { 'User-Agent': 'GeekEZ-Browser' },
+        signal: AbortSignal.timeout(10000)
     });
+    if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`HTTP ${response.status}`);
+    }
+    return response.json();
+}
+async function getXrayVersion(binaryPath = BIN_PATH) {
+    if (!binaryPath || !fs.existsSync(binaryPath)) return 'v0.0.0';
+    try {
+        const { stdout, stderr } = await promisify(execFile)(binaryPath, ['-version'], { windowsHide: true, timeout: 10000 });
+        const match = (stdout + stderr).match(/Xray\s+v?(\d+\.\d+\.\d+)/i);
+        return match ? `v${match[1]}` : 'v0.0.0';
+    } catch {
+        return 'v0.0.0';
+    }
 }
 function getLocalXrayVersion() { return getXrayVersion(BIN_PATH); }
 function compareVersions(v1, v2) { const p1 = String(v1 || '').replace(/^v/i, '').split('.').map(Number); const p2 = String(v2 || '').replace(/^v/i, '').split('.').map(Number); for (let i = 0; i < 3; i++) { if ((p1[i] || 0) > (p2[i] || 0)) return 1; if ((p1[i] || 0) < (p2[i] || 0)) return -1; } return 0; }
@@ -6678,32 +6829,7 @@ function downloadFile(url, dest, onProgress) {
         request(url);
     });
 }
-function extractZip(zipPath, destDir) {
-    return new Promise((resolve, reject) => {
-        if (os.platform() === 'win32') {
-            // Windows: 使用 adm-zip（可靠）
-            try {
-                const AdmZip = require('adm-zip');
-                const zip = new AdmZip(zipPath);
-                zip.extractAllTo(destDir, true);
-                console.log('[Extract Success] Extracted to:', destDir);
-                resolve();
-            } catch (err) {
-                console.error('[Extract Error]', err);
-                reject(err);
-            }
-        } else {
-            // macOS/Linux: 使用原生 unzip 命令
-            exec(`unzip -o "${zipPath}" -d "${destDir}"`, (err, stdout, stderr) => {
-                if (err) {
-                    console.error('[Extract Error]', err);
-                    console.error('[Extract stderr]', stderr);
-                    reject(err);
-                } else {
-                    console.log('[Extract Success]', stdout);
-                    resolve();
-                }
-            });
-        }
-    });
+async function extractZip(zipPath, destDir) {
+    const AdmZip = require('adm-zip');
+    await new AdmZip(zipPath).extractAllToAsync(destDir, true, true);
 }

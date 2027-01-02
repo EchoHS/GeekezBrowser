@@ -1,3 +1,9 @@
+首次打开会下载 Chromium 和 Xray-core。完成后点击「重启软件」。
+从自带内核的旧版切换时，先保留「应用程序」中的旧版，从另一个位置打开新版一次，再拖入「应用程序」替换旧版。
+
+On first launch, GeekEZ Browser downloads Chromium and Xray-core. Click Restart when setup finishes.
+When upgrading from a version with bundled components, open the new app from a separate location while the old copy remains in Applications, then drag the new app into Applications.
+
 IMPORTANT: What if "App is damaged" appears?
 ==================================================
 

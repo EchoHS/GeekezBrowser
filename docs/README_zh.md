@@ -76,6 +76,10 @@
 *   **macOS (Intel)**: `GeekEZ Browser-{version}-x64.dmg`
 *   **Linux**: `GeekEZ Browser-{version}-x64.AppImage`
 
+首次打开时，GeekEZ Browser 会下载 Chromium 和 Xray-core，显示进度，并在安装完成后提示重启。后续更新主体时会复用现有内核，运行内核缺失或 Chromium 有版本要求时才会下载。Xray-core 也可以通过软件内的入口独立更新。
+
+从自带内核的旧版切换时，Windows 安装器会在覆盖前复制旧内核。macOS 可以先保留「应用程序」里的旧版，从其他位置打开新版一次，再替换旧版。Linux 可用旧版 AppImage 的 `--appimage-extract` 解包，并在首次启动新版 AppImage 时把 `GEEKEZ_LEGACY_RESOURCES` 设为解包目录中 `resources` 的绝对路径。旧版文件已被移除时，软件会补下载一次缺失的内核。
+
 ### 方法 2: 源码运行
 
 **前置要求**: 安装 Node.js (v16+) 和 Git。

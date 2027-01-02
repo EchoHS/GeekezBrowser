@@ -18,6 +18,7 @@ export default defineConfig({
           'passkeys': resolve(__dirname, 'src/main/passkeys.js'),
           'local-api-security': resolve(__dirname, 'src/main/local-api-security.js'),
           'chromium-path': resolve(__dirname, 'src/main/chromium-path.js'),
+          'runtime-install': resolve(__dirname, 'src/main/runtime-install.js'),
           'close-behavior': resolve(__dirname, 'src/main/close-behavior.js'),
           'native-glass': resolve(__dirname, 'src/main/native-glass.js'),
           'xray-assets': resolve(__dirname, 'src/main/xray-assets.js'),

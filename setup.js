@@ -5,14 +5,17 @@ const os = require('os');
 const { exec } = require('child_process');
 const readline = require('readline'); // 引入 readline 用于控制光标
 const xrayAssets = require('./src/main/xray-assets');
+const {
+    CHROME_VERSION, LINUX_ARM64_CHROME_VERSION, XRAY_VERSION, CHROME_DOWNLOAD_ROOT, CHROME_MIRROR,
+    checkNetwork, githubDownloadUrl
+} = require('./src/main/runtime-install');
 
 // 配置
 const RESOURCES_BIN = path.join(__dirname, 'resources', 'bin');
 const PLATFORM_ARCH = `${os.platform()}-${os.arch()}`; // e.g., darwin-arm64, win32-x64
 const BIN_DIR = path.join(RESOURCES_BIN, PLATFORM_ARCH);
-const GH_PROXY = 'https://gh-proxy.com/';
 const XRAY_API_URL = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest';
-const XRAY_FALLBACK_VERSION = 'v26.12.22';
+const XRAY_FALLBACK_VERSION = XRAY_VERSION;
 
 // --- 辅助工具：格式化字节 ---
 function formatBytes(bytes) {
@@ -64,21 +67,10 @@ function getPlatformInfo() {
     return { xrayAsset, exeName };
 }
 
-function checkNetwork() {
-    return new Promise((resolve) => {
-        console.log('🌐 Checking network connectivity...');
-        const req = https.get('https://www.google.com', { timeout: 3000 }, (res) => {
-            resolve(res.statusCode >= 200 && res.statusCode < 400);
-        });
-        req.on('error', () => resolve(false));
-        req.on('timeout', () => { req.destroy(); resolve(false); });
-    });
-}
-
 // Fetch latest Xray version from GitHub API
 function getLatestXrayVersion(useProxy = false) {
     return new Promise((resolve, reject) => {
-        const url = useProxy ? (GH_PROXY + XRAY_API_URL) : XRAY_API_URL;
+        const url = githubDownloadUrl(XRAY_API_URL, useProxy);
         const options = {
             headers: { 'User-Agent': 'GeekEZ-Browser-Setup' },
             timeout: 10000
@@ -191,6 +183,7 @@ async function main() {
 
         const { xrayAsset, exeName } = getPlatformInfo();
         const zipPath = path.join(BIN_DIR, 'xray.zip');
+        console.log('🌐 Checking network connectivity...');
         const isGlobal = await checkNetwork();
 
         console.log(`🌍 Network: ${isGlobal ? 'Global' : 'CN (Mirror)'}`);
@@ -207,7 +200,7 @@ async function main() {
         }
 
         const baseUrl = `https://github.com/XTLS/Xray-core/releases/download/${xrayVersion}/${xrayAsset}`;
-        const downloadUrl = isGlobal ? baseUrl : (GH_PROXY + baseUrl);
+        const downloadUrl = githubDownloadUrl(baseUrl, !isGlobal);
 
         process.stdout.write(`⬇️  Downloading Xray (${xrayVersion})...\n`);
 
@@ -238,7 +231,6 @@ async function main() {
         // 2. 准备 Chrome
         process.stdout.write('⬇️  Downloading Chrome...\n');
         const DOWNLOAD_ROOT = path.join(__dirname, 'resources', 'puppeteer');
-        const MIRROR_URL = 'https://npmmirror.com/mirrors/chrome-for-testing';
 
         if (fs.existsSync(DOWNLOAD_ROOT)) {
             console.log(`🧹 Cleaning existing Chrome directory...`);
@@ -246,11 +238,12 @@ async function main() {
         }
 
         if (os.platform() === 'linux' && os.arch() === 'arm64') {
-            const buildId = '153.0.8010.5';
+            const buildId = LINUX_ARM64_CHROME_VERSION;
             const archivePath = path.join(DOWNLOAD_ROOT, 'chrome-linux-arm64.zip');
             const installPath = path.join(DOWNLOAD_ROOT, 'chrome', `linux_arm64-${buildId}`);
-            const downloadUrl = `https://storage.googleapis.com/chrome-for-testing-public/${buildId}/linux-arm64/chrome-linux-arm64.zip`;
-            fs.ensureDirSync(installPath);
+            const baseUrl = isGlobal ? CHROME_DOWNLOAD_ROOT : CHROME_MIRROR;
+            const downloadUrl = `${baseUrl}/${buildId}/linux-arm64/chrome-linux-arm64.zip`;
+            fs.mkdirSync(installPath, { recursive: true });
             console.log(`⬇️  Downloading Chrome Beta ARM64 ${buildId}...`);
             await downloadFile(downloadUrl, archivePath, 'Chrome ARM64');
             await extractZip(archivePath, installPath);
@@ -263,16 +256,15 @@ async function main() {
         }
 
         const { install } = require('@puppeteer/browsers');
-        const BUILD_ID = '150.0.7871.115';
 
-        const baseUrlChrome = isGlobal ? undefined : MIRROR_URL;
+        const baseUrlChrome = isGlobal ? undefined : CHROME_MIRROR;
 
         const chromeStartTime = Date.now();
 
         const result = await install({
             cacheDir: DOWNLOAD_ROOT,
             browser: 'chrome',
-            buildId: BUILD_ID,
+            buildId: CHROME_VERSION,
             unpack: true,
             baseUrl: baseUrlChrome,
             downloadProgressCallback: (downloadedBytes, totalBytes) => {

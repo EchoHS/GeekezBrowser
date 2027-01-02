@@ -128,6 +128,24 @@ const findChromiumExecutable = (options = {}) => {
 const resolveChromiumPath = (options = {}) => findChromiumExecutable(options).executablePath;
 const getChromiumPathDetails = (options = {}) => findChromiumExecutable(options);
 const getChromiumPath = (options = {}) => getChromiumPathDetails(options).executablePath;
+function getManagedChromiumBuildId(root, executable) {
+    const versionFolder = pathTools.relative(root, executable).split(pathTools.sep)[1];
+    return versionFolder.match(/-(\d+\.\d+\.\d+\.\d+)$/)?.[1] || '';
+}
+
+function getManagedChromiumPath(root, { platform = process.platform, arch = process.arch } = {}) {
+    const candidates = bundledBrowserPaths(root, platform).filter(candidate => {
+        const folder = pathTools.relative(root, candidate).split(pathTools.sep)[2];
+        if (platform === 'darwin' && folder !== `chrome-mac-${arch}`) return false;
+        if (platform === 'linux' && folder !== (arch === 'arm64' ? 'chrome-linux-arm64' : 'chrome-linux64')) return false;
+        return canLaunch(candidate, platform);
+    });
+    candidates.sort((first, second) => getManagedChromiumBuildId(root, second)
+        .localeCompare(getManagedChromiumBuildId(root, first), 'en', { numeric: true }));
+    return candidates[0] || null;
+}
+exports.getManagedChromiumBuildId = getManagedChromiumBuildId;
+exports.getManagedChromiumPath = getManagedChromiumPath;
 exports.canLaunch = canLaunch;
 exports.findChromiumExecutable = findChromiumExecutable;
 exports.getChromiumPath = getChromiumPath;

@@ -76,6 +76,10 @@ Go to the [**Releases**](https://github.com/EchoHS/GeekezBrowser/releases) page 
 *   **macOS (Intel)**: `GeekEZ Browser-{version}-x64.dmg`
 *   **Linux**: `GeekEZ Browser-{version}-x86_64.AppImage` or `GeekEZ Browser-{version}-arm64.AppImage`
 
+On first launch, GeekEZ Browser downloads Chromium and Xray-core, shows progress, and asks you to restart when both are ready. Later app updates reuse the installed components and download a component only when it is missing or Chromium requires a newer version. Xray-core can also be updated independently in the app.
+
+When moving from an older package that bundled both components, the Windows installer copies the old components before replacing the app. On macOS, launch the new app once from a separate location while the old copy is still in Applications, then replace it. For an older Linux AppImage, you can extract it with `--appimage-extract` and set `GEEKEZ_LEGACY_RESOURCES` to the absolute path of its extracted `resources` directory for the first launch of the new AppImage. If the old files are unavailable, GeekEZ Browser downloads the missing components once.
+
 ### Method 2: Run from Source
 
 **Prerequisites**: Node.js (v16+) and Git.

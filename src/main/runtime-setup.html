@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>GeekEZ Browser</title>
+<style>
+    :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+    body { margin: 30px; }
+    h1 { margin: 0 0 10px; font-size: 22px; }
+    p { margin: 0 0 15px; line-height: 1.5; }
+    progress { width: 100%; height: 16px; accent-color: #2364e3; }
+    #status { margin-top: 10px; font-variant-numeric: tabular-nums; }
+</style>
+<h1 id="heading"></h1>
+<p id="detail"></p>
+<progress id="progress"></progress>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+    const heading = document.getElementById('heading');
+    const detail = document.getElementById('detail');
+    const status = document.getElementById('status');
+    const progress = document.getElementById('progress');
+    window.renderRuntimeSetup = ({ title, description, message, fraction }) => {
+        heading.textContent = title;
+        detail.textContent = description;
+        if (status.textContent !== message) status.textContent = message;
+        progress.setAttribute('aria-label', title);
+        if (fraction === null) progress.removeAttribute('value');
+        else progress.value = fraction;
+    };
+</script>

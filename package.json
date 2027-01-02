@@ -1,6 +1,6 @@
 {
   "name": "geekez-browser",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "description": "Stealthy Anti-Detect Browser for E-Commerce",
   "main": "out/main/index.js",
   "author": "EchoHS",
@@ -21,29 +21,9 @@
       "output": "dist"
     },
     "files": [
-      "**/*",
-      "!**/*.ts",
-      "!*.map",
-      "!package-lock.json",
-      "!dist",
-      "!_Trash_Bin",
-      "!release"
-    ],
-    "extraResources": [
-      {
-        "from": "resources/bin",
-        "to": "bin",
-        "filter": [
-          "**/*"
-        ]
-      },
-      {
-        "from": "resources/puppeteer",
-        "to": "puppeteer",
-        "filter": [
-          "**/*"
-        ]
-      }
+      "out/**/*",
+      "resources/{icon.ico,logo.ico,logo.svg}",
+      "src/renderer/icon.png"
     ],
     "win": {
       "target": [
@@ -66,6 +46,7 @@
       "artifactName": "${productName}-${version}-${arch}.${ext}"
     },
     "nsis": {
+      "include": "build/installer.nsh",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
