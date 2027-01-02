@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.on('config-sync-status', listener);
         return () => ipcRenderer.removeListener('config-sync-status', listener);
     },
+    onXrayUpdateStatus: (callback) => {
+        const listener = (_event, status) => callback(status);
+        ipcRenderer.on('xray-update-status', listener);
+        return () => ipcRenderer.removeListener('xray-update-status', listener);
+    },
     onSyncSettingsApplied: (callback) => {
         const listener = (event, settings) => callback(settings);
         ipcRenderer.on('sync-settings-applied', listener);

@@ -44,7 +44,8 @@
                     </path>
                     <circle cx="12" cy="12" r="3"></circle>
                 </svg></div>
-            <div class="icon-btn" :class="{ 'has-update': hasUpdateBadge }" @click="checkUpdates" title="Check Updates" id="btnUpdate"><svg viewBox="0 0 24 24"
+            <div class="icon-btn" :class="{ 'has-update': hasUpdateBadge }" @click="checkUpdates"
+                :title="updateButtonTitle" id="btnUpdate"><svg viewBox="0 0 24 24"
                     width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
                     stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10"></circle>
@@ -54,18 +55,33 @@
             <div class="lang-btn" @click="toggleLang">CN/EN</div>
         </div>
     </div>
+    <XrayUpdateModal v-if="xrayModalVisible && xrayStatus" :status="xrayStatus"
+        @close="closeXrayModal"
+        @retry="startXrayUpdate(xrayStatus.version)"
+        @switch-route="switchXrayRoute" />
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useUIStore } from '../store/useUIStore';
 import { ipcService } from '../services/ipc.service';
+import XrayUpdateModal from './XrayUpdateModal.vue';
 
 const uiStore = useUIStore();
 const appVersion = ref('');
 const pendingAppVersion = ref('');
 const pendingXrayVersion = ref('');
-const hasUpdateBadge = computed(() => !!pendingAppVersion.value || !!pendingXrayVersion.value);
+const xrayStatus = ref(null);
+const xrayModalVisible = ref(false);
+const hasXrayStatus = computed(() => !!xrayStatus.value);
+const hasUpdateBadge = computed(() => !!pendingAppVersion.value || !!pendingXrayVersion.value || hasXrayStatus.value);
+const updateButtonTitle = computed(() => {
+    if (xrayStatus.value?.phase === 'complete') return t('xrayUpdateComplete');
+    if (xrayStatus.value?.phase === 'failed') return t('xrayUpdateFailed');
+    return t(hasXrayStatus.value ? 'xrayUpdateTitle' : 'checkUpdates');
+});
+let unsubscribeXrayStatus;
+let silentUpdateTimer;
 
 const SKIPPED_APP_VERSION_KEY = 'geekez_skipped_version';
 const SKIPPED_XRAY_VERSION_KEY = 'geekez_skipped_xray_version';
@@ -152,26 +168,44 @@ async function promptAppUpdate(version, url, notes, onSkip = null) {
     );
 }
 
-async function promptXrayUpdate(version, downloadUrl) {
+function applyXrayStatus(status) {
+    xrayStatus.value = status;
+    if (status.phase === 'complete') {
+        pendingXrayVersion.value = '';
+        clearSkippedVersion(SKIPPED_XRAY_VERSION_KEY, status.version);
+    }
+}
+
+function closeXrayModal() {
+    xrayModalVisible.value = false;
+    if (['complete', 'failed'].includes(xrayStatus.value?.phase)) {
+        pendingXrayVersion.value = '';
+        xrayStatus.value = null;
+    }
+}
+
+async function startXrayUpdate(version) {
+    xrayModalVisible.value = true;
+    try {
+        if (await ipcService.invoke('download-xray-update', version)) return;
+    } catch (error) {
+        console.error('Could not start Xray update:', error);
+    }
+    xrayModalVisible.value = false;
+    uiStore.showAlert(t('xrayUpdateFailed'));
+}
+
+function switchXrayRoute() {
+    void ipcService.invoke('switch-xray-update-route').catch(() => uiStore.showAlert(t('xrayUpdateFailed')));
+}
+
+function promptXrayUpdate(version) {
     pendingXrayVersion.value = normalizeVersion(version);
     closeCheckingAlert();
 
     uiStore.showConfirm(
         `${t('xrayUpdatePrompt')} (v${version})`,
-        async () => {
-            uiStore.showAlert(`${t('xrayUpdateFound')} (v${version})`, false);
-            const success = await ipcService.invoke('download-xray-update', downloadUrl);
-            closeCheckingAlert();
-
-            if (success) {
-                pendingXrayVersion.value = '';
-                clearSkippedVersion(SKIPPED_XRAY_VERSION_KEY, version);
-                uiStore.showAlert(t('updateDownloaded'));
-                return;
-            }
-
-            uiStore.showAlert(t('updateError'));
-        },
+        () => startXrayUpdate(`v${version}`),
         '',
         {
             cancelText: t('skipVersion'),
@@ -203,12 +237,13 @@ async function checkAppUpdateFlow(onSkip = null) {
 }
 
 async function checkXrayUpdateFlow() {
+    if (hasXrayStatus.value) return { prompted: false, update: true };
     const xrayRes = await ipcService.invoke('check-xray-update');
     const remoteVersion = normalizeVersion(xrayRes?.remote);
 
     if (!xrayRes?.update || !remoteVersion) {
         pendingXrayVersion.value = '';
-        return { prompted: false, update: false };
+        return { prompted: false, update: false, error: xrayRes?.error || '' };
     }
 
     if (getSkippedVersion(SKIPPED_XRAY_VERSION_KEY) === remoteVersion) {
@@ -216,11 +251,15 @@ async function checkXrayUpdateFlow() {
         return { prompted: false, update: false, skipped: true };
     }
 
-    await promptXrayUpdate(remoteVersion, xrayRes.downloadUrl);
+    promptXrayUpdate(remoteVersion);
     return { prompted: true, update: true };
 }
 
 const checkUpdates = async () => {
+    if (hasXrayStatus.value) {
+        xrayModalVisible.value = true;
+        return;
+    }
     const btn = document.getElementById('btnUpdate');
     if (btn) {
         btn.style.transition = 'transform 1s';
@@ -240,7 +279,7 @@ const checkUpdates = async () => {
         const xrayResult = await checkXrayUpdateFlow();
         if (xrayResult.prompted) return;
 
-        uiStore.showAlert(hadError ? t('updateError') : t('noUpdate'));
+        uiStore.showAlert(hadError || xrayResult.error ? t('updateError') : t('noUpdate'));
     } catch (e) {
         uiStore.showAlert(t('updateError'));
     } finally {
@@ -268,6 +307,10 @@ const toggleLang = () => {
 };
 
 onMounted(() => {
+    unsubscribeXrayStatus = window.electronAPI?.onXrayUpdateStatus?.(applyXrayStatus);
+    ipcService.invoke('get-xray-update-status').then(status => {
+        if (status && !xrayStatus.value) applyXrayStatus(status);
+    }).catch(() => {});
     uiStore.setTheme(uiStore.theme, false);
     ipcService.getAppInfo()
         .then((info) => {
@@ -285,9 +328,14 @@ onMounted(() => {
         })
         .catch(() => { });
 
-    setTimeout(() => {
+    silentUpdateTimer = setTimeout(() => {
         checkUpdatesSilent().catch(() => { });
     }, 2200);
+});
+
+onUnmounted(() => {
+    unsubscribeXrayStatus?.();
+    clearTimeout(silentUpdateTimer);
 });
 </script>
 

@@ -1,5 +1,6 @@
 const path = require('path');
 const fs = require('fs-extra');
+const { createHash } = require('node:crypto');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { getManagedChromiumPath, getManagedChromiumBuildId, canLaunch } = require('./chromium-path');
@@ -10,6 +11,7 @@ const CHROME_VERSION = '150.0.7871.115';
 const LINUX_ARM64_CHROME_VERSION = '153.0.8010.5';
 const CHROME_MIRROR = 'https://npmmirror.com/mirrors/chrome-for-testing';
 const CHROME_DOWNLOAD_ROOT = 'https://storage.googleapis.com/chrome-for-testing-public';
+const GITHUB_DOWNLOAD_MIRROR = 'https://gh-proxy.com/';
 const GEO_FILES = ['geoip.dat', 'geosite.dat'];
 
 async function checkNetwork(fetch = globalThis.fetch) {
@@ -27,7 +29,7 @@ async function checkNetwork(fetch = globalThis.fetch) {
 }
 
 function githubDownloadUrl(url, useMirror) {
-    return useMirror ? `https://gh-proxy.com/${url}` : url;
+    return useMirror ? GITHUB_DOWNLOAD_MIRROR + url : url;
 }
 
 function runtimePaths(userData, platform = process.platform, arch = process.arch) {
@@ -158,32 +160,74 @@ async function migrateRuntimes(paths, sources) {
     }
 }
 
-async function downloadXrayZip(fetch, url, archive, onProgress) {
+async function downloadXrayZip(fetch, url, archive, { onProgress, integrity, routeSignal, connectTimeoutMs = 60000 }) {
     const idle = new AbortController();
-    const timer = setTimeout(() => idle.abort(new Error('Xray download stalled')), 60000);
-    const signal = AbortSignal.any([idle.signal, AbortSignal.timeout(30 * 60 * 1000)]);
+    const onTimeout = () => idle.abort(new Error('Xray download stalled'));
+    let timer = setTimeout(onTimeout, connectTimeoutMs);
+    const signals = [idle.signal, AbortSignal.timeout(30 * 60 * 1000)];
+    if (routeSignal) signals.push(routeSignal);
+    const signal = AbortSignal.any(signals);
     try {
         const response = await fetch(url, { signal });
-        if (!response.ok || !response.body) throw new Error(`Xray download failed (HTTP ${response.status})`);
-
-        const total = Number(response.headers.get('content-length')) || 0;
+        if (!response.ok || !response.body) {
+            await response.body?.cancel();
+            throw new Error(`Xray download failed (HTTP ${response.status})`);
+        }
+        const encoding = response.headers.get('content-encoding');
+        const contentLength = !encoding || encoding === 'identity' ? Number(response.headers.get('content-length')) || 0 : 0;
+        const total = integrity?.size ?? contentLength;
+        const hash = integrity && createHash('sha256');
         let downloaded = 0;
         const progress = new Transform({
             transform(chunk, _encoding, callback) {
-                timer.refresh();
+                if (downloaded === 0) {
+                    clearTimeout(timer);
+                    timer = setTimeout(onTimeout, 60000);
+                } else {
+                    timer.refresh();
+                }
                 downloaded += chunk.length;
+                if (total && downloaded > total) return callback(new Error('Xray download exceeds expected size'));
+                hash?.update(chunk);
                 onProgress(downloaded, total);
                 callback(null, chunk);
             }
         });
         await pipeline(response.body, progress, fs.createWriteStream(archive), { signal });
         if (!downloaded || (total && downloaded !== total)) throw new Error('Xray download was incomplete');
+        if (hash && hash.digest('hex') !== integrity.sha256) throw new Error('Xray download checksum mismatch');
     } catch (error) {
         if (signal.aborted) throw signal.reason;
         throw error;
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function stageXray(paths, staging, version, {
+    mirror = '', fetch = globalThis.fetch, extractZip, getXrayVersion, onProgress, onDownloaded,
+    integrity, routeSignal, connectTimeoutMs
+}) {
+    const asset = resolveXrayAssetName();
+    if (!asset) throw new Error(`Xray is unavailable for ${paths.target}`);
+    const archive = path.join(staging, 'xray.zip');
+    const url = `https://github.com/XTLS/Xray-core/releases/download/${version}/${asset}`;
+    await downloadXrayZip(fetch, mirror + url, archive, { onProgress, integrity, routeSignal, connectTimeoutMs });
+    routeSignal?.throwIfAborted();
+    onDownloaded();
+
+    const stageBin = path.join(staging, 'bin');
+    await fs.ensureDir(stageBin);
+    await extractZip(archive, stageBin);
+    const extracted = path.join(stageBin, paths.exe);
+    if (process.platform !== 'win32') await fs.chmod(extracted, 0o755);
+    if (!hasXray(extracted, stageBin) || await getXrayVersion(extracted) !== version) {
+        throw new Error(`Downloaded Xray does not match ${version} or is missing data files`);
+    }
+    const binaryDir = path.join(stageBin, paths.target);
+    await fs.ensureDir(binaryDir);
+    await fs.rename(extracted, path.join(binaryDir, paths.exe));
+    return stageBin;
 }
 
 async function installRuntime(component, paths, {
@@ -214,25 +258,10 @@ async function installRuntime(component, paths, {
                 return cacheDir;
             }
 
-            const asset = resolveXrayAssetName();
-            if (!asset) throw new Error(`Xray is unavailable for ${paths.target}`);
-            const archive = path.join(staging, 'xray.zip');
-            const url = `https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${asset}`;
-            await downloadXrayZip(fetch, githubDownloadUrl(url, mirrored), archive, onProgress);
-            report({ phase: 'install' });
-
-            const stageBin = path.join(staging, 'bin');
-            await fs.ensureDir(stageBin);
-            await extractZip(archive, stageBin);
-            const extracted = path.join(stageBin, paths.exe);
-            if (process.platform !== 'win32') await fs.chmod(extracted, 0o755);
-            if (!hasXray(extracted, stageBin) || await getXrayVersion(extracted) !== XRAY_VERSION) {
-                throw new Error(`Downloaded Xray does not match ${XRAY_VERSION} or is missing data files`);
-            }
-            const binaryDir = path.join(stageBin, paths.target);
-            await fs.ensureDir(binaryDir);
-            await fs.rename(extracted, path.join(binaryDir, paths.exe));
-            return stageBin;
+            return stageXray(paths, staging, XRAY_VERSION, {
+                mirror: mirrored ? GITHUB_DOWNLOAD_MIRROR : '', fetch, extractZip, getXrayVersion, onProgress,
+                onDownloaded: () => report({ phase: 'install' })
+            });
         };
 
         let staged;
@@ -250,6 +279,6 @@ async function installRuntime(component, paths, {
 
 module.exports = {
     CHROME_VERSION, LINUX_ARM64_CHROME_VERSION, XRAY_VERSION, CHROME_DOWNLOAD_ROOT, CHROME_MIRROR,
-    checkNetwork, githubDownloadUrl,
+    GITHUB_DOWNLOAD_MIRROR, checkNetwork, githubDownloadUrl, withStaging, stageXray,
     runtimePaths, recoverRuntimeFiles, missingRuntimes, pendingRuntimes, migrateRuntimes, installRuntime
 };

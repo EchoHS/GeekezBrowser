@@ -17,7 +17,7 @@ const { promisify } = require('util');
 const chromiumLocator = require('./chromium-path');
 const {
     runtimePaths, recoverRuntimeFiles, missingRuntimes, pendingRuntimes, migrateRuntimes, installRuntime,
-    checkNetwork, githubDownloadUrl
+    GITHUB_DOWNLOAD_MIRROR, checkNetwork, withStaging, stageXray
 } = require('./runtime-install');
 const { CLOSE_BEHAVIOR, decideCloseAction, normalizeCloseBehavior } = require('./close-behavior');
 const { fetchLatestGitHubReleaseInfo } = require('./release-check');
@@ -190,7 +190,11 @@ const EXTENSION_STORE_CATALOG = [
 
 let activeProcesses = {};
 let launchingProfiles = new Set();
-let xrayUpdateInProgress = false;
+let xrayUpdateState = null;
+let xrayUpdateTask = null;
+let xrayDownloadController = null;
+let availableXrayUpdate = null;
+let xrayTransientUsers = 0;
 const profileResourceWrites = new Set();
 let profileApiQueue = Promise.resolve();
 let configSync = null;
@@ -4628,6 +4632,10 @@ async function runProxyLatencyTest(proxyStr, { signal } = {}) {
         return { success: false, msg: "Format Err" };
     }
 
+    if (xrayUpdateState?.phase === 'installing') {
+        return { success: false, msg: 'Xray core is being updated; retry shortly' };
+    }
+    xrayTransientUsers++;
     let tempConfigDir;
     let xrayProcess = null;
     try {
@@ -4677,10 +4685,14 @@ async function runProxyLatencyTest(proxyStr, { signal } = {}) {
     } catch (err) {
         return { success: false, msg: err.message };
     } finally {
-        if (xrayProcess && xrayProcess.exitCode === null && xrayProcess.signalCode === null) {
-            await forceKill(xrayProcess.pid);
+        try {
+            if (xrayProcess && xrayProcess.exitCode === null && xrayProcess.signalCode === null) {
+                await forceKill(xrayProcess.pid);
+            }
+            if (tempConfigDir) await fs.remove(tempConfigDir).catch(() => {});
+        } finally {
+            xrayTransientUsers--;
         }
-        if (tempConfigDir) await fs.remove(tempConfigDir).catch(() => {});
     }
 }
 
@@ -4729,152 +4741,152 @@ ipcMain.handle('set-title-bar-color', (e, colors) => {
     win.setBackgroundColor(colors.bg);
 });
 ipcMain.handle('check-app-update', async () => { try { const releaseInfo = await fetchLatestGitHubReleaseInfo({ owner: 'EchoHS', repo: 'GeekezBrowser', currentVersion: app.getVersion() }); if (compareVersions(releaseInfo.latestVersion, app.getVersion()) > 0) { return { update: true, remote: releaseInfo.latestVersion, url: 'https://browser.geekez.net/#downloads', notes: releaseInfo.notes }; } return { update: false }; } catch (e) { return { update: false, error: e.message }; } });
+const XRAY_DOWNLOAD_MIRRORS = [GITHUB_DOWNLOAD_MIRROR, 'https://ghproxy.net/', 'https://gh-proxy.org/'];
+
+async function getXrayDownloadRoutes() {
+    // Use the same reachability probe as the first-run installer.
+    return await checkNetwork() ? ['', ...XRAY_DOWNLOAD_MIRRORS] : [...XRAY_DOWNLOAD_MIRRORS, ''];
+}
+
 async function checkXrayUpdateAvailable() {
-    try {
-        const useMirror = !(await checkNetwork());
-        const apiUrl = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest';
-        const release = await fetchJson(githubDownloadUrl(apiUrl, useMirror));
-        if (!release || !release.tag_name) return { update: false };
+    if (xrayUpdateTask) return { update: false };
+    const assetName = xrayRelease.resolveXrayAssetName();
+    if (!assetName) return { update: false, error: 'Unsupported Xray platform or architecture' };
 
-        const remoteVersion = release.tag_name;
-        const localVersion = await getLocalXrayVersion();
-        if (compareVersions(remoteVersion, localVersion) <= 0) return { update: false };
+    const apiUrl = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest';
+    // Prefer GitHub for the digest, with the existing mirror as the API fallback.
+    for (const mirror of ['', GITHUB_DOWNLOAD_MIRROR]) {
+        try {
+            const release = await fetchJson(mirror + apiUrl);
+            const version = release?.tag_name;
+            const asset = Array.isArray(release?.assets) && release.assets.find(item => item?.name === assetName);
+            const digest = typeof asset?.digest === 'string' && /^sha256:([a-f0-9]{64})$/i.exec(asset.digest);
+            if (typeof version !== 'string' || !/^v\d+\.\d+\.\d+$/.test(version) ||
+                !digest || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
+                throw new Error('Xray release metadata is incomplete');
+            }
 
-        const assetName = xrayRelease.resolveXrayAssetName({
-            platform: os.platform(),
-            arch: os.arch()
-        });
-        if (!assetName) {
-            return { update: false, error: `Unsupported platform/arch: ${os.platform()}-${os.arch()}` };
+            if (xrayUpdateTask) return { update: false };
+            xrayTransientUsers++;
+            let localVersion;
+            try {
+                localVersion = await getXrayVersion();
+            } finally {
+                xrayTransientUsers--;
+            }
+            if (xrayUpdateTask) return { update: false };
+            if (compareVersions(version, localVersion) <= 0) {
+                availableXrayUpdate = null;
+                return { update: false };
+            }
+
+            availableXrayUpdate = { version, integrity: { size: asset.size, sha256: digest[1].toLowerCase() } };
+            return { update: true, remote: version.slice(1) };
+        } catch (error) {
+            console.warn('[Xray Update] Release check failed:', mirror || 'GitHub', error.message);
         }
+    }
+    return { update: false, error: 'Could not retrieve Xray release metadata' };
+}
 
-        return {
-            update: true,
-            remote: remoteVersion.replace(/^v/, ''),
-            downloadUrl: githubDownloadUrl(
-                `https://github.com/XTLS/Xray-core/releases/download/${remoteVersion}/${assetName}`, useMirror
-            )
-        };
-    } catch (e) {
-        return { update: false };
+function reportXrayUpdate(state) {
+    xrayUpdateState = { ...xrayUpdateState, ...state };
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('xray-update-status', xrayUpdateState);
     }
 }
-ipcMain.handle('check-xray-update', checkXrayUpdateAvailable);
-ipcMain.handle('download-xray-update', async (e, url) => {
-    if (xrayUpdateInProgress) return false;
-    xrayUpdateInProgress = true;
-    const exeName = process.platform === 'win32' ? 'xray.exe' : 'xray';
-    const expectedVersion = String(url || '').match(/\/download\/(v?\d+\.\d+\.\d+)\//i)?.[1] || '';
-    const tempBase = os.tmpdir();
-    const updateId = `xray_update_${Date.now()}`;
-    const tempDir = path.join(tempBase, updateId);
-    const zipPath = path.join(tempDir, 'xray.zip');
-    try {
-        fs.mkdirSync(tempDir, { recursive: true });
-        await downloadFile(url, zipPath);
-        const extractDir = path.join(tempDir, 'extracted');
-        fs.mkdirSync(extractDir, { recursive: true });
-        await extractZip(zipPath, extractDir);
-        function findXrayBinary(dir) {
-            const files = fs.readdirSync(dir);
-            for (const file of files) {
-                const fullPath = path.join(dir, file);
-                const stat = fs.statSync(fullPath);
-                if (stat.isDirectory()) {
-                    const found = findXrayBinary(fullPath);
-                    if (found) return found;
-                } else if (file === exeName) {
-                    return fullPath;
-                }
-            }
-            return null;
-        }
-        const xrayBinary = findXrayBinary(extractDir);
-        console.log('[Update Debug] Searched in:', extractDir);
-        console.log('[Update Debug] Found binary:', xrayBinary);
-        if (!xrayBinary) {
-            // 列出所有文件帮助调试
-            const allFiles = [];
-            function listAllFiles(dir, prefix = '') {
-                const files = fs.readdirSync(dir);
-                files.forEach(file => {
-                    const fullPath = path.join(dir, file);
-                    const stat = fs.statSync(fullPath);
-                    if (stat.isDirectory()) {
-                        allFiles.push(prefix + file + '/');
-                        listAllFiles(fullPath, prefix + file + '/');
-                    } else {
-                        allFiles.push(prefix + file);
-                    }
-                });
-            }
-            listAllFiles(extractDir);
-            console.log('[Update Debug] All extracted files:', allFiles);
-            throw new Error('Xray binary not found in package');
-        }
 
-        const extractedVersion = await getXrayVersion(xrayBinary);
-        if (extractedVersion === 'v0.0.0') {
-            throw new Error('Downloaded Xray binary version could not be detected');
-        }
-        if (expectedVersion && compareVersions(extractedVersion, expectedVersion) !== 0) {
-            throw new Error(`Downloaded Xray version mismatch: expected ${expectedVersion}, got ${extractedVersion}`);
-        }
-
-        // Stop environments before replacing Xray. Clearing activeProcesses
-        // without closing Puppeteer leaves Chrome processes alive and their
-        // browser_data SingletonLock files survive the next app restart.
-        if (launchingProfiles.size > 0) {
-            throw new Error('Please wait for profile startup to finish before updating Xray');
-        }
-        await stopAllRunningProfilesFromTray();
-
-        // Windows文件锁规避：先重命名旧文件，再复制新文件
-        const oldPath = BIN_PATH + '.old';
-        let oldBinaryMoved = false;
-        if (fs.existsSync(BIN_PATH)) {
-            try {
-                if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-            } catch (e) { }
-            fs.renameSync(BIN_PATH, oldPath);
-            oldBinaryMoved = true;
-        }
+async function downloadXrayUpdate(staging, { version, integrity }) {
+    const routes = await getXrayDownloadRoutes();
+    for (const [index, mirror] of routes.entries()) {
+        const controller = new AbortController();
+        xrayDownloadController = controller;
+        let lastProgress = 0;
+        const route = mirror ? new URL(mirror).hostname : 'GitHub';
+        const canSwitch = index < routes.length - 1;
+        reportXrayUpdate({ phase: 'connecting', route, canSwitch, downloaded: 0, total: integrity.size });
         try {
-            fs.ensureDirSync(BIN_DIR);
-            fs.copyFileSync(xrayBinary, BIN_PATH);
-            if (process.platform !== 'win32') fs.chmodSync(BIN_PATH, '755');
-            const installedVersion = await getXrayVersion(BIN_PATH);
-            if (installedVersion !== extractedVersion) {
-                throw new Error(`Installed Xray version mismatch: expected ${extractedVersion}, got ${installedVersion}`);
-            }
-            try {
-                if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-            } catch (e) { }
+            return await stageXray(managedRuntime, staging, version, {
+                mirror, integrity, routeSignal: controller.signal, connectTimeoutMs: 15000, extractZip, getXrayVersion,
+                onProgress(downloaded, total) {
+                    const now = Date.now();
+                    if (downloaded !== total && now - lastProgress < 120) return;
+                    lastProgress = now;
+                    reportXrayUpdate({ phase: 'downloading', downloaded, total });
+                },
+                onDownloaded: () => reportXrayUpdate({ phase: 'verifying', canSwitch: false })
+            });
         } catch (error) {
-            try {
-                if (fs.existsSync(BIN_PATH)) fs.unlinkSync(BIN_PATH);
-            } catch (cleanupError) { }
-            if (oldBinaryMoved && fs.existsSync(oldPath)) {
-                fs.renameSync(oldPath, BIN_PATH);
-            }
-            throw error;
+            reportXrayUpdate({ canSwitch: false });
+            console.warn('[Xray Update] Download attempt ended:', route, error.message);
+            if (!canSwitch) throw error;
+            await fs.emptyDir(staging);
+        } finally {
+            xrayDownloadController = null;
         }
-        // 清理临时目录（即使失败也不影响更新）
-        try {
-            fs.rmSync(tempDir, { recursive: true, force: true });
-        } catch (cleanupErr) {
-            console.warn('[Cleanup Warning] Failed to remove temp dir:', cleanupErr.message);
-        }
-        return true;
-    } catch (e) {
-        console.error('Xray update failed:', e);
-        try {
-            if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
-        } catch (err) { }
-        return false;
-    } finally {
-        xrayUpdateInProgress = false;
     }
+}
+
+async function replaceXrayBinary(stagedBinary, version) {
+    const backup = BIN_PATH + '.old';
+    const hadPrevious = fs.existsSync(BIN_PATH);
+    fs.ensureDirSync(BIN_DIR);
+    if (hadPrevious) {
+        fs.rmSync(backup, { force: true });
+        fs.renameSync(BIN_PATH, backup);
+    }
+    try {
+        fs.renameSync(stagedBinary, BIN_PATH);
+        const installedVersion = await getXrayVersion();
+        if (installedVersion !== version) {
+            throw new Error(`Installed Xray version mismatch: expected ${version}, got ${installedVersion}`);
+        }
+    } catch (error) {
+        if (hadPrevious) fs.renameSync(backup, BIN_PATH);
+        else fs.rmSync(BIN_PATH, { force: true });
+        throw error;
+    }
+    await fs.remove(backup).catch(error => console.warn('[Xray Update] Backup cleanup failed:', error.message));
+}
+
+async function runXrayUpdate(release) {
+    try {
+        await withStaging(path.dirname(RESOURCES_BIN), async staging => {
+            const stageBin = await downloadXrayUpdate(staging, release);
+            // Let running profiles finish through their normal shutdown path.
+            const isXrayInUse = () => launchingProfiles.size || Object.keys(activeProcesses).length || xrayTransientUsers;
+            if (isXrayInUse()) {
+                reportXrayUpdate({ phase: 'waiting' });
+                while (isXrayInUse() && !isAppQuitting) await delay(1000);
+            }
+            if (isAppQuitting) return;
+            reportXrayUpdate({ phase: 'installing' });
+            await replaceXrayBinary(path.join(stageBin, managedRuntime.target, managedRuntime.exe), release.version);
+        });
+        if (!isAppQuitting) reportXrayUpdate({ phase: 'complete' });
+    } catch (error) {
+        console.error('[Xray Update] Update failed:', error);
+        reportXrayUpdate({ phase: 'failed', canSwitch: false });
+    }
+}
+
+ipcMain.handle('check-xray-update', checkXrayUpdateAvailable);
+ipcMain.handle('get-xray-update-status', () => xrayUpdateState);
+ipcMain.handle('download-xray-update', (_event, version) => {
+    if (xrayUpdateTask) return xrayUpdateState?.version === version;
+    const release = availableXrayUpdate;
+    if (!release || version !== release.version) return false;
+    if (xrayUpdateState?.phase === 'complete' && xrayUpdateState.version === version) return false;
+
+    xrayUpdateState = null;
+    reportXrayUpdate({ version, phase: 'connecting', route: '', canSwitch: false, downloaded: 0, total: release.integrity.size });
+    xrayUpdateTask = runXrayUpdate(release).finally(() => { xrayUpdateTask = null; });
+    return true;
+});
+ipcMain.handle('switch-xray-update-route', () => {
+    if (!xrayUpdateState?.canSwitch || !xrayDownloadController) return;
+    reportXrayUpdate({ canSwitch: false });
+    xrayDownloadController.abort(new Error('Download route changed by user'));
 });
 ipcMain.handle('get-running-ids', () => Object.keys(activeProcesses));
 ipcMain.handle('get-profile-runtime-state', () => ({
@@ -5873,9 +5885,6 @@ ipcMain.handle('export-data', async (e, type) => {
 
 // --- 核心启动逻辑 ---
 const launchProfileHandler = async (event, profileId, watermarkStyle, preferredLang, launchOptions = {}) => {
-    if (xrayUpdateInProgress) {
-        throw profileResourceError('Xray core is being updated; retry launching shortly', 409);
-    }
     if (profileResourceWrites.has(profileId)) {
         throw profileResourceError('Profile data is being updated; retry launching shortly', 409);
     }
@@ -5932,6 +5941,9 @@ const launchProfileHandler = async (event, profileId, watermarkStyle, preferredL
 
     if (profileResourceWrites.has(profileId)) {
         throw profileResourceError('Profile data is being updated; retry launching shortly', 409);
+    }
+    if (xrayUpdateState?.phase === 'installing') {
+        throw profileResourceError('Xray core is being updated; retry launching shortly', 409);
     }
     await markLaunching(true);
     updateLaunchProgress(
@@ -6782,7 +6794,6 @@ async function getXrayVersion(binaryPath = BIN_PATH) {
         return 'v0.0.0';
     }
 }
-function getLocalXrayVersion() { return getXrayVersion(BIN_PATH); }
 function compareVersions(v1, v2) { const p1 = String(v1 || '').replace(/^v/i, '').split('.').map(Number); const p2 = String(v2 || '').replace(/^v/i, '').split('.').map(Number); for (let i = 0; i < 3; i++) { if ((p1[i] || 0) > (p2[i] || 0)) return 1; if ((p1[i] || 0) < (p2[i] || 0)) return -1; } return 0; }
 function downloadFile(url, dest, onProgress) {
     return new Promise((resolve, reject) => {
